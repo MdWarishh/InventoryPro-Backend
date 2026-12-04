@@ -41,15 +41,20 @@ export const getDashboardStats = async (user, branchId) => {
     monthExpenseAgg,
     productStocksForMrp,
     mrpStockIns,
+    productsInStock,
   ] = await Promise.all([
     prisma.productStock.aggregate({ where: filter, _sum: { currentStock: true } }),
     prisma.productStock.findMany({
-      where: filter,
+      where: { ...filter, product: { isActive: true } },
       include: { product: { select: { minStockAlert: true } } },
     }).then(stocks => stocks.filter(s => s.currentStock <= s.product.minStockAlert).length),
  prisma.stockOut.findMany({ where: { ...invoiceFilter, date: { gte: startOfToday } }, select: { sellingPrice: true, quantity: true, invoiceId: true } }),
 prisma.stockOut.findMany({ where: { ...invoiceFilter, date: { gte: startOfMonth } }, select: { sellingPrice: true, quantity: true, invoiceId: true } }),
-    prisma.product.count({ where: { isActive: true } }),
+    // Catalog count: active products carried by this branch (all active products
+    // when no branch is selected). Previously this ignored the branch entirely.
+    prisma.product.count({
+      where: { isActive: true, ...(filter.branchId && { productStocks: { some: { branchId: filter.branchId } } }) },
+    }),
     prisma.stockIn.findMany({
       where: filter,
       take: 5,
@@ -82,6 +87,10 @@ prisma.stockOut.findMany({ where: { ...invoiceFilter, date: { gte: startOfMonth 
       where: { ...filter, origin: 'PURCHASE' },
       select: { productId: true, branchId: true, mrp: true, date: true },
       orderBy: { date: 'desc' },
+    }),
+    // Available-stock count: distinct active products with stock > 0 in scope.
+    prisma.product.count({
+      where: { isActive: true, productStocks: { some: { ...filter, currentStock: { gt: 0 } } } },
     }),
   ])
 
@@ -124,6 +133,7 @@ const monthSalesInvoiceIds = new Set(monthSales.map(s => s.invoiceId))
  todaySales: { amount: todaySalesAmount, count: todaySalesInvoiceIds.size },
 monthSales: { amount: monthSalesAmount, count: monthSalesInvoiceIds.size },
   totalProducts,
+    productsInStock,
     recentStockIns,
     recentStockOuts,
     totalRevenue,

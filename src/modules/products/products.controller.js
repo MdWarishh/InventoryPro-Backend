@@ -31,10 +31,11 @@ export const update = async (req, res) => {
     ...req.body,
     ...(images && { images }),
 
-    // 🔥 FIX BOOLEAN
-    hasSerialNumbers:
-      req.body.hasSerialNumbers === "true" ||
-      req.body.hasSerialNumbers === true,
+    // Only touch serial tracking when the client actually sent the field — an
+    // absent field must not silently switch tracking off.
+    hasSerialNumbers: req.body.hasSerialNumbers === undefined
+      ? undefined
+      : (req.body.hasSerialNumbers === "true" || req.body.hasSerialNumbers === true),
   }
 
   // 🔥 REMOVE undefined fields
@@ -44,13 +45,14 @@ export const update = async (req, res) => {
 
   const product = await productsService.updateProduct(
     req.params.id,
-    cleanData
+    cleanData,
+    req.user
   )
 
   sendSuccess(res, product, 'Product updated successfully.')
 }
 
 export const remove = async (req, res) => {
-  await productsService.deleteProduct(req.params.id)
+  await productsService.deleteProduct(req.params.id, req.user)
   sendSuccess(res, null, 'Product deleted successfully.')
 }

@@ -24,6 +24,10 @@ router.get('/products-in-stock', stockController.getProductsWithStock)
 router.get('/history/:type', stockController.getHistory)
 router.post('/transfer', isSuperAdmin, stockController.transferStock)
 
+// ── Purchase price history (cost data → admins only) ─────────────────────────
+router.post('/price-history', isAdminOrAbove, stockController.setPurchasePrice)
+router.get('/price-history/:productId', isAdminOrAbove, stockController.getPriceHistory)
+
 // ── Analytics ─────────────────────────────────────────────────────────────────
 router.get('/analytics/monthly',   analyticsController.getMonthlyRevenue)
 router.get('/analytics/yearly',    analyticsController.getYearlyRevenue)

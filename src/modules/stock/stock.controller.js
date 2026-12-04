@@ -59,3 +59,12 @@ export const removeUnsoldFromStockInController = async (req, res, next) => {
     next(err)
   }
 }
+export const setPurchasePrice = async (req, res) => {
+  const result = await stockService.setPurchasePrice(req.body, req.user)
+  sendSuccess(res, result, 'Purchase price updated. It applies from the effective date onward; past transactions are unchanged.')
+}
+
+export const getPriceHistory = async (req, res) => {
+  const result = await stockService.getPriceHistory(req.params.productId)
+  sendSuccess(res, result)
+}

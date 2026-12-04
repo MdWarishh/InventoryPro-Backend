@@ -1,5 +1,14 @@
 import prisma from '../../config/db.js'
 import { generateSKU } from '../../utils/generateSKU.js'
+import { recordPurchasePrice } from '../../utils/stockLedger.js'
+
+// Purchase (cost) price is visible to admins only; STAFF never receive it.
+const canSeeCost = (user) => user?.role === 'SUPER_ADMIN' || user?.role === 'BRANCH_ADMIN'
+const stripCost = (user, product) => {
+  if (!product || canSeeCost(user)) return product
+  const { purchasePrice, ...rest } = product
+  return rest
+}
 
 export const getAllProducts = async (user, { page = 1, limit = 20, search, categoryId, branchId, lowStock } = {}) => {
   const skip = (page - 1) * limit
@@ -40,7 +49,7 @@ export const getAllProducts = async (user, { page = 1, limit = 20, search, categ
   const total = await prisma.product.count({ where })
 
   return {
-    products: filtered,
+    products: filtered.map(p => stripCost(user, p)),
     pagination: { total, page: Number(page), limit: Number(limit), pages: Math.ceil(total / limit) },
   }
 }
@@ -65,14 +74,14 @@ export const getProductById = async (id, user) => {
     },
   })
   if (!product) throw { statusCode: 404, message: 'Product not found.' }
-  return product
+  return stripCost(user, product)
 }
 
 export const createProduct = async (data, user) => {
   const { 
     name, sku, description, categoryId, unit, purchasePrice, 
     sellingPrice, gstRate, hsnCode, minStockAlert, images, 
-    barcode, hasSerialNumbers, branchIds, brand
+    barcode, hasSerialNumbers, branchIds, brand, mrp
   } = data
 
  const finalSKU = sku || await generateSKU(data.categoryName || 'GEN')
@@ -87,6 +96,7 @@ export const createProduct = async (data, user) => {
       unit: unit || 'pcs',
       purchasePrice: Number(purchasePrice) || 0,
       sellingPrice: Number(sellingPrice) || 0,
+      mrp: Number(mrp) || 0,
       gstRate: Number(gstRate) || 18,
       hsnCode, minStockAlert: Number(minStockAlert) || 10,
       images: images || [], barcode,
@@ -134,46 +144,95 @@ export const createProduct = async (data, user) => {
   return product
 }
 
-export const updateProduct = async (id, data) => {
+// A product is a shared catalog entry. A branch admin may only change or delete it
+// when no OTHER branch is actively using it (stock on hand or any stock movement),
+// so one branch cannot alter another branch's live inventory.
+export const assertProductWritable = async (db, productId, user) => {
+  if (!user || user.role === 'SUPER_ADMIN') return
+  const other = { productId, branchId: { not: user.branchId } }
+  const [stocked, ins, outs] = await Promise.all([
+    db.productStock.count({ where: { ...other, currentStock: { not: 0 } } }),
+    db.stockIn.count({ where: other }),
+    db.stockOut.count({ where: other }),
+  ])
+  if (stocked + ins + outs > 0) {
+    throw { statusCode: 403, message: 'This product is also used by another branch. Only a Super Admin can change or delete it.' }
+  }
+}
+
+export const updateProduct = async (id, data, user = null) => {
   const product = await prisma.product.findUnique({ where: { id } })
   if (!product) throw { statusCode: 404, message: 'Product not found.' }
+  await assertProductWritable(prisma, id, user)
 
   if (data.sku && data.sku !== product.sku) {
     const existing = await prisma.product.findUnique({ where: { sku: data.sku } })
     if (existing) throw { statusCode: 409, message: 'SKU already exists.' }
   }
 
-  return prisma.product.update({
-    where: { id },
-    data: {
-      name: data.name,
-      sku: data.sku,
-      description: data.description,
-      categoryId: data.categoryId,
-      unit: data.unit,
-      purchasePrice: data.purchasePrice !== undefined ? Number(data.purchasePrice) : undefined,
-      sellingPrice: data.sellingPrice !== undefined ? Number(data.sellingPrice) : undefined,
-      gstRate: data.gstRate !== undefined ? Number(data.gstRate) : undefined,
-      hsnCode: data.hsnCode,
-      minStockAlert: data.minStockAlert !== undefined ? Number(data.minStockAlert) : undefined,
-      images: data.images,
-      barcode: data.barcode,
-      hasSerialNumbers: data.hasSerialNumbers,
-       brand: data.brand,
-    },
-    include: { category: true },
+  // Serial tracking can only be switched while the product has no stock and no
+  // serial records — otherwise serial records and quantities would desync.
+  let hasSerialNumbers
+  if (data.hasSerialNumbers !== undefined) {
+    hasSerialNumbers = data.hasSerialNumbers === true || data.hasSerialNumbers === 'true'
+    if (hasSerialNumbers !== product.hasSerialNumbers) {
+      const [stocked, serials, movements] = await Promise.all([
+        prisma.productStock.count({ where: { productId: id, currentStock: { not: 0 } } }),
+        prisma.serialNumber.count({ where: { productId: id } }),
+        prisma.stockIn.count({ where: { productId: id } }),
+      ])
+      if (stocked + serials + movements > 0) {
+        throw { statusCode: 400, message: 'Serial tracking cannot be changed for a product that already has stock or stock history.' }
+      }
+    }
+  }
+
+  const newPurchasePrice = data.purchasePrice !== undefined && data.purchasePrice !== '' ? Number(data.purchasePrice) : undefined
+  const priceChanged = newPurchasePrice !== undefined && Number.isFinite(newPurchasePrice) && newPurchasePrice !== product.purchasePrice
+
+  return prisma.$transaction(async (tx) => {
+    const updated = await tx.product.update({
+      where: { id },
+      data: {
+        name: data.name,
+        sku: data.sku,
+        description: data.description,
+        categoryId: data.categoryId,
+        unit: data.unit,
+        sellingPrice: data.sellingPrice !== undefined ? Number(data.sellingPrice) : undefined,
+        gstRate: data.gstRate !== undefined ? Number(data.gstRate) : undefined,
+        hsnCode: data.hsnCode,
+        minStockAlert: data.minStockAlert !== undefined ? Number(data.minStockAlert) : undefined,
+        images: data.images,
+        barcode: data.barcode,
+        hasSerialNumbers,
+        brand: data.brand,
+      },
+      include: { category: true },
+    })
+    // Purchase price goes through the price-history ledger: it applies from now
+    // on; past invoices and stock-ins keep their own stored prices.
+    if (priceChanged) {
+      await recordPurchasePrice(tx, {
+        productId: id, purchasePrice: newPurchasePrice, effectiveFrom: new Date(),
+        source: 'MANUAL_EDIT', note: 'Edited from product form', userId: user?.id ?? null,
+      })
+      return tx.product.findUnique({ where: { id }, include: { category: true } })
+    }
+    return updated
   })
 }
 
-export const deleteProduct = async (id) => {
+export const deleteProduct = async (id, user = null) => {
   const product = await prisma.product.findUnique({ where: { id } })
   if (!product) throw { statusCode: 404, message: 'Product not found.' }
+  await assertProductWritable(prisma, id, user)
   await prisma.product.update({ where: { id }, data: { isActive: false } })
 }
 
 export const searchProducts = async (query, user) => {
   const branchFilter = user.role === 'SUPER_ADMIN' ? {} : { branchId: user.branchId }
-  return prisma.product.findMany({
+  const results = await prisma.product.findMany({
     where: {
       isActive: true,
       OR: [
@@ -188,4 +247,5 @@ export const searchProducts = async (query, user) => {
     },
     take: 20,
   })
+  return results.map(p => stripCost(user, p))
 }

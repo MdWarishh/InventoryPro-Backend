@@ -29,6 +29,6 @@ export const search = async (req, res) => {
 export const getByDealer = async (req, res) => {
   const { dealerId } = req.params
   const { productId, branchId } = req.query
-  const serials = await serialService.getSerialsByDealer(dealerId, productId, branchId)
+  const serials = await serialService.getSerialsByDealer(dealerId, productId, branchId, req.user)
   sendSuccess(res, serials)
 }

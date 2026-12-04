@@ -29,7 +29,11 @@ export const errorMiddleware = (err, req, res, next) => {
   }
 
   const statusCode = err.statusCode || 500
-  const message = err.message || 'Internal server error'
+  // Unexpected (5xx) errors can carry Prisma query / schema details — never send
+  // those to clients in production. Intentional 4xx messages pass through.
+  const message = statusCode >= 500 && process.env.NODE_ENV === 'production'
+    ? 'Internal server error'
+    : (err.message || 'Internal server error')
 
   res.status(statusCode).json({
     success: false,

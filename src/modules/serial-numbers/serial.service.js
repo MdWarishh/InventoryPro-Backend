@@ -1,9 +1,18 @@
 import prisma from '../../config/db.js'
+import { decrementBranchStock } from '../../utils/stockLedger.js'
+import { assertDealerAccess } from '../dealers/dealers.service.js'
+import { notifyInventoryChanged } from '../../sse/sse.manager.js'
+
+// Read scope, same rule as the other read endpoints (getAvailableSerials,
+// searchSerials, stock history): a non-super-admin always sees only their own
+// branch — a branchId in the query cannot widen that.
+const readBranch = (user, requestedBranchId) =>
+  user.role === 'SUPER_ADMIN' ? (requestedBranchId || undefined) : (user.branchId ?? null)
 
 export const getSerialsByProduct = async (productId, branchId, status, user) => {
   const where = { productId }
-  if (branchId) where.branchId = branchId
-  else if (user.role !== 'SUPER_ADMIN') where.branchId = user.branchId
+  const scope = readBranch(user, branchId)
+  if (scope !== undefined) where.branchId = scope
   if (status) where.status = status
 
   return prisma.serialNumber.findMany({
@@ -35,13 +44,20 @@ export const markSerialDamaged = async (id, user) => {
     throw { statusCode: 400, message: `Cannot mark as damaged. Current status: ${serial.status}` }
   }
 
-  await prisma.$transaction([
-    prisma.serialNumber.update({ where: { id }, data: { status: 'DAMAGED' } }),
-    prisma.productStock.update({
-      where: { productId_branchId: { productId: serial.productId, branchId: serial.branchId } },
-      data: { currentStock: { decrement: 1 } },
-    }),
-  ])
+  await prisma.$transaction(async (tx) => {
+    // Conditional update: only one of several concurrent / double-clicked requests
+    // can move the serial out of AVAILABLE, so stock is deducted exactly once.
+    const res = await tx.serialNumber.updateMany({
+      where: { id, status: 'AVAILABLE', branchId: serial.branchId },
+      data: { status: 'DAMAGED' },
+    })
+    if (res.count !== 1) {
+      throw { statusCode: 409, message: 'This serial number was already marked as damaged or sold.' }
+    }
+    // Shared race-safe deduction — never drives branch stock negative.
+    await decrementBranchStock(tx, { productId: serial.productId, branchId: serial.branchId, quantity: 1, label: serial.serialNumber })
+  })
+  notifyInventoryChanged({ branchId: serial.branchId, reason: 'serial_damaged' })
 }
 
 export const searchSerials = async (query, user) => {
@@ -58,11 +74,15 @@ export const searchSerials = async (query, user) => {
     take: 30,
   })
 }
-export const getSerialsByDealer = async (dealerId, productId, branchId) => {
+export const getSerialsByDealer = async (dealerId, productId, requestedBranchId, user) => {
+  // Same guard as every /dealers/:id route: 404 if missing, 403 if another branch's dealer.
+  await assertDealerAccess(dealerId, user)
+  const branchId = readBranch(user, requestedBranchId)
+
   // Dealer ko jo stockIns diye gaye unke IDs nikalo
   const stockInWhere = { dealerId }
   if (productId) stockInWhere.productId = productId
-  if (branchId) stockInWhere.branchId = branchId
+  if (branchId !== undefined) stockInWhere.branchId = branchId
 
   const stockIns = await prisma.stockIn.findMany({
     where: stockInWhere,
@@ -74,7 +94,7 @@ export const getSerialsByDealer = async (dealerId, productId, branchId) => {
   // Sirf TRANSFERRED serials jo abhi dealer ke paas hain (sold nahi hue)
   const serialWhere = { stockInId: { in: stockInIds }, status: 'TRANSFERRED' }
   if (productId) serialWhere.productId = productId
-  if (branchId) serialWhere.branchId = branchId
+  if (branchId !== undefined) serialWhere.branchId = branchId
 
   return prisma.serialNumber.findMany({
     where: serialWhere,

@@ -44,3 +44,14 @@ export const bulkAssignLabel = async (req, res) => {
   const result = await invoicesService.bulkAssignLabel(invoiceIds, labelId || null, req.user)
   sendSuccess(res, result, result.message)
 }
+export const exportExcel = async (req, res) => {
+  const { workbook, count, truncated } = await invoicesService.exportInvoicesExcel(req.user, req.query)
+  const stamp = new Date().toISOString().slice(0, 10)
+  res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+  res.setHeader('Content-Disposition', `attachment; filename="invoices-${stamp}.xlsx"`)
+  res.setHeader('X-Export-Count', String(count))
+  res.setHeader('X-Export-Truncated', String(truncated))
+  res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition, X-Export-Count, X-Export-Truncated')
+  await workbook.xlsx.write(res)
+  res.end()
+}

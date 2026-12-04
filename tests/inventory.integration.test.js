@@ -1,0 +1,607 @@
+// Integration tests for stock accounting, invoices, dealer inventory, expenses and
+// branch isolation. They exercise the real services against a real PostgreSQL.
+//
+// SAFETY: refuses to run unless DATABASE_URL points at a LOCAL database whose name
+// contains "test" — it wipes that database's tables before running.
+//
+//   DATABASE_URL=postgresql://test:test@localhost:54329/invtest npm test
+import { test, before, after } from 'node:test'
+import assert from 'node:assert/strict'
+
+const url = process.env.DATABASE_URL || ''
+if (!/@(localhost|127\.0\.0\.1)(:\d+)?\/[^/?]*test[^/?]*/i.test(url)) {
+  console.error('Refusing to run: DATABASE_URL must be a local *test* database.')
+  process.exit(1)
+}
+
+const { default: prisma } = await import('../src/config/db.js')
+const stock = await import('../src/modules/stock/stock.service.js')
+const invoices = await import('../src/modules/invoices/invoices.service.js')
+const dealers = await import('../src/modules/dealers/dealers.service.js')
+const reports = await import('../src/modules/reports/reports.service.js')
+const expenses = await import('../src/modules/expenses/expenses.service.js')
+const products = await import('../src/modules/products/products.service.js')
+const { hasPermission } = await import('../src/middlewares/role.middleware.js')
+
+const ctx = {}
+const qty = async (productId, branchId) =>
+  (await prisma.productStock.findUnique({ where: { productId_branchId: { productId, branchId } } }))?.currentStock ?? 0
+const expectReject = async (p, re) => {
+  let err
+  try { await p } catch (e) { err = e }
+  assert.ok(err, 'expected rejection')
+  if (re) assert.match(String(err.message ?? err), re)
+  return err
+}
+let seq = 0
+const sku = () => `T-${Date.now()}-${++seq}`
+
+before(async () => {
+  // Wipe the TEST database (guarded above).
+  const tables = await prisma.$queryRaw`SELECT tablename FROM pg_tables WHERE schemaname='public' AND tablename <> '_prisma_migrations'`
+  await prisma.$executeRawUnsafe(`TRUNCATE ${tables.map(t => `"${t.tablename}"`).join(', ')} CASCADE`)
+
+  ctx.branchA = await prisma.branch.create({ data: { name: 'Branch A', code: 'A' } })
+  ctx.branchB = await prisma.branch.create({ data: { name: 'Branch B', code: 'B' } })
+  const mkUser = (name, role, branchId) => prisma.user.create({
+    data: { name, email: `${name}@t.local`, password: 'x', role, branchId },
+    include: { permissions: true },
+  })
+  ctx.superAdmin = await mkUser('super', 'SUPER_ADMIN', null)
+  ctx.adminA = await mkUser('adminA', 'BRANCH_ADMIN', ctx.branchA.id)
+  ctx.staffA = await mkUser('staffA', 'STAFF', ctx.branchA.id)
+  ctx.adminB = await mkUser('adminB', 'BRANCH_ADMIN', ctx.branchB.id)
+  ctx.dealer = await prisma.dealer.create({ data: { name: 'Dealer One', branchId: ctx.branchA.id } })
+})
+
+after(async () => { await prisma.$disconnect() })
+
+// ── ISSUE 04 — a newly created product deducts exactly like any other ────────
+test('new product: stock-in then invoice deducts stock and snapshots cost', async () => {
+  const p = await products.createProduct({ name: 'New Gadget', sku: sku(), hasSerialNumbers: false }, ctx.adminA)
+  assert.equal(await qty(p.id, ctx.branchA.id), 0)
+
+  await stock.stockIn({ productId: p.id, branchId: ctx.branchA.id, quantity: 10, purchasePrice: 100, mrp: 150, date: '2026-01-05' }, ctx.adminA)
+  assert.equal(await qty(p.id, ctx.branchA.id), 10)
+
+  const inv = await invoices.createInvoice({
+    branchId: ctx.branchA.id, customerName: 'C1', date: '2026-01-15',
+    items: [{ productId: p.id, quantity: 3, sellingPrice: 200, gstRate: 0 }],
+  }, ctx.adminA)
+  assert.equal(await qty(p.id, ctx.branchA.id), 7, 'stock deducted by 3')
+  assert.equal(inv.stockOuts[0].purchasePrice, 100, 'cost snapshot stored')
+  assert.equal(inv.totalAmount, 600)
+  ctx.gadget = p
+})
+
+// ── Critical rule 4/5 — insufficient stock rejects and rolls back atomically ─
+test('insufficient stock: invoice rejected, nothing persisted', async () => {
+  const before = await prisma.invoice.count()
+  await expectReject(invoices.createInvoice({
+    branchId: ctx.branchA.id, customerName: 'C2',
+    items: [
+      { productId: ctx.gadget.id, quantity: 1, sellingPrice: 1 },
+      { productId: ctx.gadget.id, quantity: 50, sellingPrice: 1 },
+    ],
+  }, ctx.adminA), /Insufficient stock/)
+  assert.equal(await prisma.invoice.count(), before, 'no invoice row left behind')
+  assert.equal(await qty(ctx.gadget.id, ctx.branchA.id), 7, 'first line rolled back too')
+})
+
+// ── Critical rule 6 — concurrent sales never oversell ────────────────────────
+test('concurrency: parallel invoices never drive stock negative', async () => {
+  const results = await Promise.allSettled(Array.from({ length: 6 }, (_, i) => invoices.createInvoice({
+    branchId: ctx.branchA.id, customerName: `Race${i}`,
+    items: [{ productId: ctx.gadget.id, quantity: 2, sellingPrice: 10 }],
+  }, ctx.adminA)))
+  const ok = results.filter(r => r.status === 'fulfilled').length
+  assert.equal(ok, 3, '7 units → exactly 3 sales of 2')
+  assert.equal(await qty(ctx.gadget.id, ctx.branchA.id), 1)
+})
+
+// ── Issue 07 — the same invoice processed twice deducts once ─────────────────
+test('idempotency: duplicate submit with same clientRequestId deducts once', async () => {
+  const p = await products.createProduct({ name: 'Idem', sku: sku(), hasSerialNumbers: false }, ctx.adminA)
+  await stock.stockIn({ productId: p.id, branchId: ctx.branchA.id, quantity: 5, purchasePrice: 10 }, ctx.adminA)
+  const payload = { branchId: ctx.branchA.id, customerName: 'Dup', clientRequestId: 'req-123',
+    items: [{ productId: p.id, quantity: 2, sellingPrice: 20 }] }
+  const [a, b] = await Promise.all([invoices.createInvoice(payload, ctx.adminA), invoices.createInvoice(payload, ctx.adminA)])
+  assert.equal(a.id, b.id)
+  assert.equal(await qty(p.id, ctx.branchA.id), 3)
+  const again = await invoices.createInvoice(payload, ctx.adminA)
+  assert.equal(again.id, a.id)
+  assert.equal(await qty(p.id, ctx.branchA.id), 3)
+})
+
+// ── Issue 02 — price changes apply forward only ──────────────────────────────
+test('purchase price history: Jan ₹100 stays on Jan sales, Feb ₹120 applies from Feb', async () => {
+  const p = await products.createProduct({ name: 'Priced', sku: sku(), hasSerialNumbers: false }, ctx.adminA)
+  await stock.stockIn({ productId: p.id, branchId: ctx.branchA.id, quantity: 20, purchasePrice: 100, date: '2026-01-02' }, ctx.adminA)
+  const jan = await invoices.createInvoice({ branchId: ctx.branchA.id, customerName: 'Jan', date: '2026-01-20',
+    items: [{ productId: p.id, quantity: 1, sellingPrice: 150 }] }, ctx.adminA)
+
+  await stock.setPurchasePrice({ productId: p.id, purchasePrice: 120, effectiveFrom: '2026-02-01' }, ctx.adminA)
+  const feb = await invoices.createInvoice({ branchId: ctx.branchA.id, customerName: 'Feb', date: '2026-02-10',
+    items: [{ productId: p.id, quantity: 1, sellingPrice: 150 }] }, ctx.adminA)
+  const backdated = await invoices.createInvoice({ branchId: ctx.branchA.id, customerName: 'JanLate', date: '2026-01-25',
+    items: [{ productId: p.id, quantity: 1, sellingPrice: 150 }] }, ctx.adminA)
+
+  assert.equal(feb.stockOuts[0].purchasePrice, 120)
+  assert.equal(backdated.stockOuts[0].purchasePrice, 100, 'a sale dated before the change uses the old price')
+  const janAgain = await invoices.getInvoiceById(jan.id, ctx.adminA)
+  assert.equal(janAgain.stockOuts[0].purchasePrice, 100, 'old invoice untouched')
+  const janStockIn = await prisma.stockIn.findFirst({ where: { productId: p.id } })
+  assert.equal(janStockIn.purchasePrice, 100, 'historical stock-in untouched')
+  assert.equal((await prisma.product.findUnique({ where: { id: p.id } })).purchasePrice, 120, 'current price updated')
+
+  // a back-dated stock-in at an old price must not override the newer current price
+  await stock.stockIn({ productId: p.id, branchId: ctx.branchA.id, quantity: 1, purchasePrice: 90, date: '2026-01-10' }, ctx.adminA)
+  assert.equal((await prisma.product.findUnique({ where: { id: p.id } })).purchasePrice, 120)
+})
+
+// ── Rule 7/8 — edit reverses & re-applies; delete reverses exactly once ──────
+test('invoice edit and delete keep stock exact', async () => {
+  const p = await products.createProduct({ name: 'EditMe', sku: sku(), hasSerialNumbers: false }, ctx.adminA)
+  await stock.stockIn({ productId: p.id, branchId: ctx.branchA.id, quantity: 10, purchasePrice: 5 }, ctx.adminA)
+  const inv = await invoices.createInvoice({ branchId: ctx.branchA.id, customerName: 'E',
+    items: [{ productId: p.id, quantity: 4, sellingPrice: 9 }] }, ctx.adminA)
+  assert.equal(await qty(p.id, ctx.branchA.id), 6)
+
+  await invoices.updateInvoice(inv.id, { customerName: 'E', items: [{ productId: p.id, quantity: 7, sellingPrice: 9 }] }, ctx.adminA)
+  assert.equal(await qty(p.id, ctx.branchA.id), 3)
+  await expectReject(invoices.updateInvoice(inv.id, { customerName: 'E', items: [{ productId: p.id, quantity: 11, sellingPrice: 9 }] }, ctx.adminA), /Insufficient/)
+  assert.equal(await qty(p.id, ctx.branchA.id), 3, 'failed edit rolled back')
+
+  const [d1, d2] = await Promise.allSettled([invoices.deleteInvoice(inv.id, ctx.adminA), invoices.deleteInvoice(inv.id, ctx.adminA)])
+  assert.equal([d1, d2].filter(r => r.status === 'fulfilled').length, 1, 'only one delete succeeds')
+  assert.equal(await qty(p.id, ctx.branchA.id), 10, 'stock restored exactly once')
+  assert.ok(await prisma.activityLog.findFirst({ where: { action: 'INVOICE_DELETED' } }), 'audit snapshot written')
+})
+
+// ── Issue 03 — due dates ─────────────────────────────────────────────────────
+test('due date defaults to month end (leap-year safe) and is validated', async () => {
+  const p = await products.createProduct({ name: 'Due', sku: sku(), hasSerialNumbers: false }, ctx.adminA)
+  await stock.stockIn({ productId: p.id, branchId: ctx.branchA.id, quantity: 5, purchasePrice: 1 }, ctx.adminA)
+  const mk = (date, dueDate) => invoices.createInvoice({ branchId: ctx.branchA.id, customerName: 'D', date, dueDate,
+    items: [{ productId: p.id, quantity: 1, sellingPrice: 1 }] }, ctx.adminA)
+  assert.equal((await mk('2026-11-12')).dueDate.toISOString().slice(0, 10), '2026-11-30')
+  assert.equal((await mk('2028-02-12')).dueDate.toISOString().slice(0, 10), '2028-02-29')
+  assert.equal((await mk('2026-11-12', '2026-12-15')).dueDate.toISOString().slice(0, 10), '2026-12-15')
+  await expectReject(mk('2026-11-12', '2026-11-01'), /earlier than the invoice date/)
+})
+
+// ── Issue 05 — serial validation + editing ───────────────────────────────────
+test('serial products: no double sale; stock-in edits need no serial re-entry; serials editable', async () => {
+  const p = await products.createProduct({ name: 'Serial', sku: sku(), hasSerialNumbers: true }, ctx.adminA)
+  const si = await stock.stockIn({ productId: p.id, branchId: ctx.branchA.id, quantity: 3, purchasePrice: 50,
+    serialNumbers: ['s-1', 'S-2', 'S-3'] }, ctx.adminA)
+  const serials = await prisma.serialNumber.findMany({ where: { productId: p.id }, orderBy: { serialNumber: 'asc' } })
+  assert.deepEqual(serials.map(s => s.serialNumber), ['S-1', 'S-2', 'S-3'])
+
+  await invoices.createInvoice({ branchId: ctx.branchA.id, customerName: 'S',
+    items: [{ productId: p.id, quantity: 1, sellingPrice: 80, serialNumberIds: [serials[0].id] }] }, ctx.adminA)
+  await expectReject(invoices.createInvoice({ branchId: ctx.branchA.id, customerName: 'S2',
+    items: [{ productId: p.id, quantity: 1, sellingPrice: 80, serialNumberIds: [serials[0].id] }] }, ctx.adminA), /already sold/)
+  await expectReject(invoices.createInvoice({ branchId: ctx.branchA.id, customerName: 'S3',
+    items: [{ productId: p.id, quantity: 1, sellingPrice: 80 }] }, ctx.adminA), /Select serial numbers/)
+  assert.equal(await qty(p.id, ctx.branchA.id), 2)
+
+  // Price-only edit: no serials sent → accepted (was: "serial numbers required")
+  const edited = await stock.updateStockIn(si.id, { purchasePrice: 55 }, ctx.adminA)
+  assert.equal(edited.purchasePrice, 55)
+  assert.equal(edited.quantity, 3)
+
+  // Rename an unsold serial; sold one is locked; qty derived 1 locked + 2
+  const renamed = await stock.updateStockIn(si.id, { serialNumbers: ['S-2', 'S-9'] }, ctx.adminA)
+  assert.equal(renamed.quantity, 3)
+  assert.deepEqual(renamed.serialNumbers.map(s => s.serialNumber).sort(), ['S-1', 'S-2', 'S-9'])
+  assert.equal(await qty(p.id, ctx.branchA.id), 2)
+
+  // Removing an unsold serial reduces qty and stock
+  await stock.updateStockIn(si.id, { serialNumbers: ['S-9'] }, ctx.adminA)
+  assert.equal(await qty(p.id, ctx.branchA.id), 1)
+
+  // Duplicate serial rejected; sold record can't be deleted (history kept)
+  const other = await stock.stockIn({ productId: p.id, branchId: ctx.branchA.id, quantity: 1, purchasePrice: 50, serialNumbers: ['X-1'] }, ctx.adminA)
+  await expectReject(stock.updateStockIn(other.id, { serialNumbers: ['S-1'] }, ctx.adminA), /already exists/)
+  await expectReject(stock.deleteStockIn(si.id, ctx.adminA), /already sold/)
+})
+
+// ── Issue 06 — product picker only offers in-stock products ──────────────────
+test('invoice product picker hides sold-out products', async () => {
+  const p = await products.createProduct({ name: 'SoldOut', sku: sku(), hasSerialNumbers: false }, ctx.adminA)
+  await stock.stockIn({ productId: p.id, branchId: ctx.branchA.id, quantity: 2, purchasePrice: 1 }, ctx.adminA)
+  let list = await stock.getProductsWithStock(ctx.adminA, { search: 'SoldOut' })
+  assert.equal(list.find(x => x.id === p.id)?.currentStock, 2)
+  await invoices.createInvoice({ branchId: ctx.branchA.id, customerName: 'X', items: [{ productId: p.id, quantity: 2, sellingPrice: 1 }] }, ctx.adminA)
+  list = await stock.getProductsWithStock(ctx.adminA, { search: 'SoldOut' })
+  assert.equal(list.find(x => x.id === p.id), undefined)
+  const staffList = await stock.getProductsWithStock(ctx.staffA, {})
+  assert.ok(staffList.every(x => x.purchasePrice === undefined), 'staff never receive cost')
+})
+
+// ── Issues 01 / 07 — dealer inventory ────────────────────────────────────────
+test('dealer inventory: supply, sale, return, cancellation stay consistent everywhere', async () => {
+  const p = await products.createProduct({ name: 'DealerItem', sku: sku(), hasSerialNumbers: false }, ctx.adminA)
+  await stock.stockIn({ productId: p.id, branchId: ctx.branchA.id, quantity: 10, purchasePrice: 40 }, ctx.adminA)
+  const d = ctx.dealer.id
+  const inHand = async () => (await dealers.getDealerAssignedProducts(d)).products.find(x => x.productId === p.id)?.quantity ?? 0
+
+  await dealers.createDealerStockIn(d, { productId: p.id, branchId: ctx.branchA.id, quantity: 5, costPrice: 40 }, ctx.adminA.id)
+  assert.equal(await qty(p.id, ctx.branchA.id), 5, 'branch stock moved to dealer')
+  assert.equal(await inHand(), 5)
+  const overview0 = await dealers.getDealersOverviewStats(ctx.branchA.id)
+
+  const inv = await invoices.createInvoice({ branchId: ctx.branchA.id, customerName: 'Dealer One', dealerId: d,
+    items: [{ productId: p.id, quantity: 2, sellingPrice: 70 }] }, ctx.adminA)
+  assert.equal(await inHand(), 3, 'dealer in-hand deducted by the invoice')
+  assert.equal(await qty(p.id, ctx.branchA.id), 5, 'branch stock not deducted twice')
+  const overview1 = await dealers.getDealersOverviewStats(ctx.branchA.id)
+  assert.equal(overview0.productsInHand - overview1.productsInHand, 2, 'dashboard Product In Hand updates')
+  const summary = await dealers.getDealerStockSummary(d)
+  assert.equal(summary.summary.find(s => s.product?.id === p.id).currentStock, 3, 'stock summary agrees')
+
+  await expectReject(invoices.createInvoice({ branchId: ctx.branchA.id, customerName: 'Dealer One', dealerId: d,
+    items: [{ productId: p.id, quantity: 4, sellingPrice: 70 }] }, ctx.adminA), /Insufficient dealer stock/)
+
+  await dealers.createDealerSalesReturn(d, { productId: p.id, branchId: ctx.branchA.id, quantity: 1 }, ctx.adminA.id)
+  assert.equal(await inHand(), 2)
+  assert.equal(await qty(p.id, ctx.branchA.id), 6)
+
+  await invoices.deleteInvoice(inv.id, ctx.adminA)
+  assert.equal(await inHand(), 4, 'cancellation returns units to the dealer exactly once')
+  assert.equal(await qty(p.id, ctx.branchA.id), 6, 'cancelling a dealer invoice does not add branch stock')
+
+  // concurrent dealer invoices cannot oversell the dealer balance (4)
+  const rs = await Promise.allSettled(Array.from({ length: 4 }, () => invoices.createInvoice({
+    branchId: ctx.branchA.id, customerName: 'Dealer One', dealerId: d,
+    items: [{ productId: p.id, quantity: 2, sellingPrice: 70 }] }, ctx.adminA)))
+  assert.equal(rs.filter(r => r.status === 'fulfilled').length, 2)
+  assert.equal(await inHand(), 0)
+  const picker = (await dealers.getDealerAssignedProducts(d)).products.find(x => x.productId === p.id)
+  assert.equal(picker.quantity, 0, 'sold-out dealer product reports 0 (hidden by picker)')
+})
+
+test('dealer classification: legacy supply counts, supplier purchase does not', async () => {
+  const p = await products.createProduct({ name: 'Legacy', sku: sku(), hasSerialNumbers: false }, ctx.adminA)
+  const d = await prisma.dealer.create({ data: { name: 'Legacy Dealer', branchId: ctx.branchA.id } })
+  // Legacy dealer supply (pre-"origin" column): PURCHASE + "Dealer supply:" note
+  await prisma.stockIn.create({ data: { productId: p.id, branchId: ctx.branchA.id, quantity: 4, purchasePrice: 10,
+    dealerId: d.id, sourceNote: 'Dealer supply: Legacy Dealer', createdBy: ctx.adminA.id } })
+  // Genuine purchase FROM the dealer as supplier
+  await stock.stockIn({ productId: p.id, branchId: ctx.branchA.id, quantity: 9, purchasePrice: 10, dealerId: d.id }, ctx.adminA)
+  const item = (await dealers.getDealerAssignedProducts(d.id)).products.find(x => x.productId === p.id)
+  assert.equal(item.quantity, 4)
+  // invoice validation agrees with the screen (previously it saw 0 for legacy rows)
+  await invoices.createInvoice({ branchId: ctx.branchA.id, customerName: 'L', dealerId: d.id,
+    items: [{ productId: p.id, quantity: 4, sellingPrice: 1 }] }, ctx.adminA)
+})
+
+test('deleting a dealer with history deactivates it and keeps records', async () => {
+  const r = await dealers.deleteDealer(ctx.dealer.id)
+  assert.equal(r.deactivated, true)
+  const kept = await prisma.dealer.findUnique({ where: { id: ctx.dealer.id } })
+  assert.equal(kept.isActive, false)
+  assert.ok(await prisma.invoice.count({ where: { dealerId: ctx.dealer.id } }) > 0, 'invoices preserved')
+  const listed = await dealers.getAllDealers({ branchId: ctx.branchA.id })
+  assert.ok(!listed.dealers.some(x => x.id === ctx.dealer.id), 'deactivated dealer hidden from pickers')
+  await expectReject(invoices.createInvoice({ branchId: ctx.branchA.id, customerName: 'X', dealerId: ctx.dealer.id,
+    items: [{ productId: ctx.gadget.id, quantity: 1, sellingPrice: 1 }] }, ctx.adminA), /deactivated/)
+  await expectReject(dealers.createDealerStockIn(ctx.dealer.id, { productId: ctx.gadget.id, branchId: ctx.branchA.id, quantity: 1, costPrice: 1 }, ctx.adminA.id, ctx.adminA), /deactivated/)
+})
+
+test('stock-out line of a dealer invoice cannot be deleted directly (no phantom stock)', async () => {
+  const so = await prisma.stockOut.findFirst({ where: { invoice: { dealerId: { not: null } } } })
+  await expectReject(stock.deleteStockOut(so.id, ctx.adminA), /dealer invoice/)
+})
+
+// ── Issue 11 — branch isolation ──────────────────────────────────────────────
+test('branch dashboard counts only that branch; cross-branch writes are denied', async () => {
+  const onlyB = await products.createProduct({ name: 'OnlyB', sku: sku(), hasSerialNumbers: false }, ctx.adminB)
+  await stock.stockIn({ productId: onlyB.id, branchId: ctx.branchB.id, quantity: 3, purchasePrice: 1 }, ctx.adminB)
+  const a = await reports.getDashboardStats(ctx.adminA)
+  const b = await reports.getDashboardStats(ctx.adminB)
+  const all = await reports.getDashboardStats(ctx.superAdmin)
+  assert.equal(b.totalProducts, 1)
+  assert.equal(b.productsInStock, 1)
+  assert.equal(b.totalStock, 3)
+  assert.ok(a.totalProducts >= 1 && a.totalProducts === all.totalProducts - 1, 'A excludes the B-only product')
+  await expectReject(invoices.createInvoice({ branchId: ctx.branchB.id, customerName: 'X',
+    items: [{ productId: onlyB.id, quantity: 1, sellingPrice: 1 }] }, ctx.adminA), /Access denied/)
+  await expectReject(stock.stockIn({ productId: onlyB.id, branchId: ctx.branchB.id, quantity: 1, purchasePrice: 1 }, ctx.adminA), /Access denied/)
+})
+
+test('dealer branch isolation: other-branch admins cannot touch a dealer or its stock', async () => {
+  const dA = await prisma.dealer.create({ data: { name: 'Iso Dealer A', branchId: ctx.branchA.id } })
+  const p = await products.createProduct({ name: 'IsoItem', sku: sku(), hasSerialNumbers: false }, ctx.adminA)
+  await stock.stockIn({ productId: p.id, branchId: ctx.branchA.id, quantity: 5, purchasePrice: 1 }, ctx.adminA)
+
+  // route-level guard
+  await expectReject(dealers.assertDealerAccess(dA.id, ctx.adminB), /Access denied/)
+  assert.equal((await dealers.assertDealerAccess(dA.id, ctx.adminA)).id, dA.id)
+  assert.equal((await dealers.assertDealerAccess(dA.id, ctx.superAdmin)).id, dA.id)
+  await expectReject(dealers.assertDealerAccess('missing-id', ctx.adminA), /not found/)
+
+  // service-level: B admin cannot give A's stock to A's dealer, nor A admin move B's stock
+  await expectReject(dealers.createDealerStockIn(dA.id, { productId: p.id, branchId: ctx.branchA.id, quantity: 1, costPrice: 1 }, ctx.adminB.id, ctx.adminB), /Access denied/)
+  await expectReject(dealers.createDealerStockIn(dA.id, { productId: p.id, branchId: ctx.branchB.id, quantity: 1, costPrice: 1 }, ctx.adminA.id, ctx.adminA), /Access denied/)
+  await expectReject(dealers.createDealerSalesReturn(dA.id, { productId: p.id, branchId: ctx.branchA.id, quantity: 1 }, ctx.adminB.id, ctx.adminB), /Access denied/)
+  assert.equal(await qty(p.id, ctx.branchA.id), 5, 'no stock moved by rejected calls')
+
+  // invoices cannot attach another branch's dealer
+  const dB = await prisma.dealer.create({ data: { name: 'Iso Dealer B', branchId: ctx.branchB.id } })
+  await expectReject(invoices.createInvoice({ branchId: ctx.branchA.id, customerName: 'X', dealerId: dB.id,
+    items: [{ productId: p.id, quantity: 1, sellingPrice: 1 }] }, ctx.adminA), /different branch/)
+  assert.equal(await qty(p.id, ctx.branchA.id), 5)
+})
+
+test('products: cross-branch edit/delete blocked; serial flag protected; price edit is forward-only', async () => {
+  const shared = await products.createProduct({ name: 'SharedP', sku: sku(), hasSerialNumbers: false, branchIds: [ctx.branchA.id, ctx.branchB.id] }, ctx.superAdmin)
+  // only 0-stock placeholders in B → A may still edit
+  await products.updateProduct(shared.id, { name: 'SharedP2' }, ctx.adminA)
+  await stock.stockIn({ productId: shared.id, branchId: ctx.branchB.id, quantity: 2, purchasePrice: 10, date: '2026-01-01' }, ctx.adminB)
+  await expectReject(products.updateProduct(shared.id, { name: 'Hijack' }, ctx.adminA), /another branch/)
+  await expectReject(products.deleteProduct(shared.id, ctx.adminA), /another branch/)
+  await products.updateProduct(shared.id, { name: 'BySuper' }, ctx.superAdmin)
+
+  // omitting hasSerialNumbers keeps it; switching it with stock history is refused
+  const ser = await products.createProduct({ name: 'KeepSerial', sku: sku(), hasSerialNumbers: true }, ctx.adminA)
+  await stock.stockIn({ productId: ser.id, branchId: ctx.branchA.id, quantity: 1, purchasePrice: 5, serialNumbers: ['KS-1'] }, ctx.adminA)
+  await products.updateProduct(ser.id, { name: 'KeepSerial2' }, ctx.adminA)
+  assert.equal((await prisma.product.findUnique({ where: { id: ser.id } })).hasSerialNumbers, true)
+  await expectReject(products.updateProduct(ser.id, { hasSerialNumbers: false }, ctx.adminA), /Serial tracking cannot be changed/)
+
+  // purchase price edited from the product form → recorded in history, old sale untouched
+  const pp = await products.createProduct({ name: 'PriceEdit', sku: sku(), hasSerialNumbers: false }, ctx.adminA)
+  await stock.stockIn({ productId: pp.id, branchId: ctx.branchA.id, quantity: 5, purchasePrice: 50, date: '2026-01-01' }, ctx.adminA)
+  const before = await invoices.createInvoice({ branchId: ctx.branchA.id, customerName: 'PP', date: '2026-01-05',
+    items: [{ productId: pp.id, quantity: 1, sellingPrice: 80 }] }, ctx.adminA)
+  await products.updateProduct(pp.id, { purchasePrice: 65 }, ctx.adminA)
+  assert.equal((await prisma.product.findUnique({ where: { id: pp.id } })).purchasePrice, 65)
+  assert.ok(await prisma.productPriceHistory.findFirst({ where: { productId: pp.id, purchasePrice: 65, source: 'MANUAL_EDIT' } }))
+  const after = await invoices.createInvoice({ branchId: ctx.branchA.id, customerName: 'PP2',
+    items: [{ productId: pp.id, quantity: 1, sellingPrice: 80 }] }, ctx.adminA)
+  assert.equal(after.stockOuts[0].purchasePrice, 65, 'new sale uses the edited price')
+  assert.equal((await invoices.getInvoiceById(before.id, ctx.adminA)).stockOuts[0].purchasePrice, 50, 'old sale unchanged')
+})
+
+// ── Issues 09 / 13 — expense history & deletion ──────────────────────────────
+test('expense history shows old records; end date is inclusive; delete is audited & scoped', async () => {
+  const old = await expenses.createExpense({ title: 'Old rent', amount: 500, date: '2025-03-10' }, ctx.adminA)
+  const lastDay = await expenses.createExpense({ title: 'Month end', amount: 70, date: '2026-10-31' }, ctx.adminA)
+  await expenses.createExpense({ title: 'B expense', amount: 1, date: '2026-10-10' }, ctx.adminB)
+
+  const all = await expenses.getExpenses({ all: 'true' }, ctx.adminA)
+  assert.ok(all.expenses.some(e => e.id === old.id), 'history (all) includes last year')
+  assert.ok(all.expenses.every(e => e.branchId === ctx.branchA.id), 'branch isolated')
+  const oct = await expenses.getExpenses({ startDate: '2026-10-01', endDate: '2026-10-31' }, ctx.adminA)
+  assert.ok(oct.expenses.some(e => e.id === lastDay.id), 'last day of range included')
+  const paged = await expenses.getExpenses({ all: 'true', limit: 1, page: 2 }, ctx.adminA)
+  assert.equal(paged.expenses.length, 1)
+  assert.equal(paged.pages, all.total)
+
+  await expectReject(expenses.deleteExpense(old.id, ctx.adminB), /Access denied/)
+  // STAFF without the EXPENSES delete permission is blocked at the route
+  let status
+  hasPermission('EXPENSES', 'delete')({ user: ctx.staffA }, { status: (s) => { status = s; return { json: () => {} } } }, () => { status = 'next' })
+  assert.equal(status, 403)
+
+  // month filter (UTC) includes the 1st and the last day of the month only
+  await expenses.createExpense({ title: 'Oct 1', amount: 3, date: '2026-10-01' }, ctx.adminA)
+  await expenses.createExpense({ title: 'Nov 1', amount: 4, date: '2026-11-01' }, ctx.adminA)
+  const octM = await expenses.getExpenses({ month: '10', year: '2026' }, ctx.adminA)
+  assert.deepEqual(octM.expenses.map(e => e.title).sort(), ['Month end', 'Oct 1'])
+
+  // a non-super user with no branch never sees branch data
+  const orphan = await prisma.user.create({ data: { name: 'orphan', email: 'orphan@t.local', password: 'x', role: 'BRANCH_ADMIN', branchId: null }, include: { permissions: true } })
+  assert.equal((await expenses.getExpenses({ all: 'true' }, orphan)).expenses.length, 0)
+  assert.equal((await expenses.getExpenseStats({ all: 'true' }, orphan)).count, 0)
+  await expectReject(expenses.getExpenseById(old.id, orphan), /Access denied/)
+
+  // edits are scoped, audited, and can clear optional fields
+  await expectReject(expenses.updateExpense(lastDay.id, { amount: 1 }, ctx.adminB), /Access denied/)
+  const upd = await expenses.updateExpense(lastDay.id, { amount: 75, notes: '' }, ctx.adminA)
+  assert.equal(upd.amount, 75)
+  const editLog = await prisma.activityLog.findFirst({ where: { action: 'EXPENSE_UPDATED' } })
+  assert.equal(editLog.details.before.amount, 70)
+
+  await expenses.deleteExpense(old.id, ctx.adminA)
+  assert.equal(await prisma.expense.findUnique({ where: { id: old.id } }), null)
+  const log = await prisma.activityLog.findFirst({ where: { action: 'EXPENSE_DELETED' } })
+  assert.equal(log.details.id, old.id, 'audit snapshot kept')
+})
+
+// ── Issue 08 — Excel export respects branch + cost visibility ────────────────
+test('invoice Excel export: branch-scoped, cost hidden from staff, payment "Not tracked"', async () => {
+  const { workbook: wbAdmin, count } = await invoices.exportInvoicesExcel(ctx.adminA, {})
+  assert.ok(count > 0)
+  const header = wbAdmin.getWorksheet('Line Items').getRow(1).values
+  assert.ok(header.includes('Purchase Price'))
+  assert.ok(wbAdmin.getWorksheet('Invoices').getRow(1).values.includes('Due Date'))
+  assert.equal(wbAdmin.getWorksheet('Invoices').getRow(2).getCell('paid').value, 'Not tracked')
+  const branchCol = wbAdmin.getWorksheet('Invoices').getColumn('branch').values.slice(2)
+  assert.ok(branchCol.every(v => v === 'Branch A'), 'only own branch')
+
+  const { workbook: wbStaff } = await invoices.exportInvoicesExcel(ctx.staffA, {})
+  assert.ok(!wbStaff.getWorksheet('Line Items').getRow(1).values.includes('Purchase Price'))
+  const buf = await wbAdmin.xlsx.writeBuffer()
+  assert.ok(buf.byteLength > 1000, 'valid xlsx produced')
+})
+
+// ── Issue 15 — line order persists ───────────────────────────────────────────
+test('invoice line order is persisted and returned in order', async () => {
+  const mk = async (name) => {
+    const p = await products.createProduct({ name, sku: sku(), hasSerialNumbers: false }, ctx.adminA)
+    await stock.stockIn({ productId: p.id, branchId: ctx.branchA.id, quantity: 5, purchasePrice: 1 }, ctx.adminA)
+    return p
+  }
+  const [x, y, z] = [await mk('Zeta'), await mk('Alpha'), await mk('Mid')]
+  const inv = await invoices.createInvoice({ branchId: ctx.branchA.id, customerName: 'O',
+    items: [z, x, y].map(p => ({ productId: p.id, quantity: 1, sellingPrice: 1 })) }, ctx.adminA)
+  assert.deepEqual(inv.stockOuts.map(s => s.productId), [z.id, x.id, y.id])
+  const re = await invoices.updateInvoice(inv.id, { customerName: 'O',
+    items: [y, z, x].map(p => ({ productId: p.id, quantity: 1, sellingPrice: 1 })) }, ctx.adminA)
+  assert.deepEqual(re.stockOuts.map(s => s.productId), [y.id, z.id, x.id])
+})
+
+test('branch transfer: conserves stock, moves serials, rolls back atomically', async () => {
+  const p = await products.createProduct({ name: 'XferPlain', sku: sku(), hasSerialNumbers: false }, ctx.superAdmin)
+  const s = await products.createProduct({ name: 'XferSerial', sku: sku(), hasSerialNumbers: true }, ctx.superAdmin)
+  await stock.stockIn({ productId: p.id, branchId: ctx.branchA.id, quantity: 6, purchasePrice: 1 }, ctx.superAdmin)
+  await stock.stockIn({ productId: s.id, branchId: ctx.branchA.id, quantity: 2, purchasePrice: 1, serialNumbers: ['XF-1', 'XF-2'] }, ctx.superAdmin)
+  const serial = await prisma.serialNumber.findFirst({ where: { productId: s.id, serialNumber: 'XF-1' } })
+
+  await expectReject(stock.transferStock({ fromBranchId: ctx.branchA.id, toBranchId: ctx.branchB.id, items: [{ productId: p.id, quantity: 1 }] }, ctx.adminA), /SUPER_ADMIN/)
+  await stock.transferStock({ fromBranchId: ctx.branchA.id, toBranchId: ctx.branchB.id, items: [
+    { productId: p.id, quantity: 4 }, { productId: s.id, quantity: 1, serialNumberIds: [serial.id] },
+  ] }, ctx.superAdmin)
+  assert.equal(await qty(p.id, ctx.branchA.id), 2)
+  assert.equal(await qty(p.id, ctx.branchB.id), 4)
+  assert.equal((await prisma.serialNumber.findUnique({ where: { id: serial.id } })).branchId, ctx.branchB.id)
+
+  // second line fails → first line must not be applied either
+  await expectReject(stock.transferStock({ fromBranchId: ctx.branchA.id, toBranchId: ctx.branchB.id, items: [
+    { productId: p.id, quantity: 1 }, { productId: p.id, quantity: 99 },
+  ] }, ctx.superAdmin), /Insufficient/)
+  assert.equal(await qty(p.id, ctx.branchA.id), 2)
+  assert.equal(await qty(p.id, ctx.branchB.id), 4)
+})
+
+test('concurrent edits of one invoice never restore stock twice', async () => {
+  const p = await products.createProduct({ name: 'RaceEdit', sku: sku(), hasSerialNumbers: false }, ctx.adminA)
+  await stock.stockIn({ productId: p.id, branchId: ctx.branchA.id, quantity: 10, purchasePrice: 1 }, ctx.adminA)
+  const inv = await invoices.createInvoice({ branchId: ctx.branchA.id, customerName: 'R',
+    items: [{ productId: p.id, quantity: 4, sellingPrice: 1 }] }, ctx.adminA)
+  const edits = await Promise.allSettled([3, 5, 2, 6].map(q => invoices.updateInvoice(inv.id, { customerName: 'R',
+    items: [{ productId: p.id, quantity: q, sellingPrice: 1 }] }, ctx.adminA)))
+  assert.ok(edits.every(r => r.status === 'fulfilled'), 'edits serialise rather than fail')
+  const final = await invoices.getInvoiceById(inv.id, ctx.adminA)
+  assert.equal(await qty(p.id, ctx.branchA.id), 10 - final.stockOuts[0].quantity, 'stock = 10 − final invoiced qty')
+  // edit racing a delete: stock ends exactly restored
+  const rs = await Promise.allSettled([
+    invoices.updateInvoice(inv.id, { customerName: 'R', items: [{ productId: p.id, quantity: 1, sellingPrice: 1 }] }, ctx.adminA),
+    invoices.deleteInvoice(inv.id, ctx.adminA),
+  ])
+  assert.equal(rs[1].status, 'fulfilled')
+  assert.equal(await qty(p.id, ctx.branchA.id), 10)
+})
+
+test('concurrent stock-in / stock-out edits apply their diff once', async () => {
+  const p = await products.createProduct({ name: 'RaceRec', sku: sku(), hasSerialNumbers: false }, ctx.adminA)
+  const si = await stock.stockIn({ productId: p.id, branchId: ctx.branchA.id, quantity: 10, purchasePrice: 1 }, ctx.adminA)
+  const r1 = await Promise.allSettled([15, 15].map(q => stock.updateStockIn(si.id, { quantity: q }, ctx.adminA)))
+  assert.equal(r1.filter(r => r.status === 'fulfilled').length, 1)
+  assert.match(String(r1.find(r => r.status === 'rejected').reason.message), /changed by someone else/)
+  assert.equal(await qty(p.id, ctx.branchA.id), 15, 'increment applied once')
+
+  const so = await stock.stockOut({ productId: p.id, branchId: ctx.branchA.id, quantity: 2, sellingPrice: 1 }, ctx.adminA)
+  const r2 = await Promise.allSettled([5, 5].map(q => stock.updateStockOut(so.id, { quantity: q, sellingPrice: 1 }, ctx.adminA)))
+  assert.equal(r2.filter(r => r.status === 'fulfilled').length, 1)
+  assert.equal(await qty(p.id, ctx.branchA.id), 10, '15 − 5 sold')
+})
+
+test('stock endpoints: no cost to staff, no cross-branch invoice lines, dealer records protected', async () => {
+  const cur = await stock.getCurrentStock(ctx.staffA, {})
+  assert.ok(cur.length > 0 && cur.every(r => r.product.purchasePrice === undefined), 'staff current stock has no cost')
+  assert.ok((await stock.getCurrentStock(ctx.adminA, {})).some(r => r.product.purchasePrice !== undefined))
+
+  const pB = await products.createProduct({ name: 'InvB', sku: sku(), hasSerialNumbers: false }, ctx.adminB)
+  await stock.stockIn({ productId: pB.id, branchId: ctx.branchB.id, quantity: 3, purchasePrice: 1 }, ctx.adminB)
+  const invB = await invoices.createInvoice({ branchId: ctx.branchB.id, customerName: 'B', items: [{ productId: pB.id, quantity: 1, sellingPrice: 1 }] }, ctx.adminB)
+  const pA = await products.createProduct({ name: 'InvA', sku: sku(), hasSerialNumbers: false }, ctx.adminA)
+  await stock.stockIn({ productId: pA.id, branchId: ctx.branchA.id, quantity: 3, purchasePrice: 1 }, ctx.adminA)
+  await expectReject(stock.stockOut({ productId: pA.id, branchId: ctx.branchA.id, quantity: 1, sellingPrice: 1, invoiceId: invB.id }, ctx.adminA), /not found in this branch/)
+  assert.equal(await qty(pA.id, ctx.branchA.id), 3)
+
+  // sales-return records cannot be shrunk via "remove unsold" (would inflate dealer balance)
+  const d = await prisma.dealer.create({ data: { name: 'RetDealer', branchId: ctx.branchA.id } })
+  const ps = await products.createProduct({ name: 'RetSerial', sku: sku(), hasSerialNumbers: true }, ctx.adminA)
+  await stock.stockIn({ productId: ps.id, branchId: ctx.branchA.id, quantity: 1, purchasePrice: 1, serialNumbers: ['RT-1'] }, ctx.adminA)
+  const sn = await prisma.serialNumber.findFirst({ where: { productId: ps.id } })
+  await dealers.createDealerStockIn(d.id, { productId: ps.id, branchId: ctx.branchA.id, quantity: 1, costPrice: 1, serialNumberIds: [sn.id] }, ctx.adminA.id, ctx.adminA)
+  await dealers.createDealerSalesReturn(d.id, { productId: ps.id, branchId: ctx.branchA.id, quantity: 1, serialNumberIds: [sn.id] }, ctx.adminA.id, ctx.adminA)
+  const ret = await prisma.stockIn.findFirst({ where: { dealerId: d.id, origin: 'SALES_RETURN' } })
+  await expectReject(stock.removeUnsoldFromStockIn(ret.id, ctx.adminA), /dealer transaction/)
+})
+
+test('shared product cost basis and dealer supply edits respect branch ownership', async () => {
+  const shared = await products.createProduct({ name: 'CostShared', sku: sku(), hasSerialNumbers: false, branchIds: [ctx.branchA.id, ctx.branchB.id] }, ctx.superAdmin)
+  await stock.stockIn({ productId: shared.id, branchId: ctx.branchB.id, quantity: 2, purchasePrice: 10 }, ctx.adminB)
+  await expectReject(stock.setPurchasePrice({ productId: shared.id, purchasePrice: 1 }, ctx.adminA), /another branch/)
+  await stock.setPurchasePrice({ productId: shared.id, purchasePrice: 12 }, ctx.superAdmin)
+
+  // dealer supply edit cannot be moved onto another branch's stock by a branch admin
+  const p = await products.createProduct({ name: 'DSupply', sku: sku(), hasSerialNumbers: false, branchIds: [ctx.branchA.id, ctx.branchB.id] }, ctx.superAdmin)
+  await stock.stockIn({ productId: p.id, branchId: ctx.branchA.id, quantity: 5, purchasePrice: 1 }, ctx.superAdmin)
+  await stock.stockIn({ productId: p.id, branchId: ctx.branchB.id, quantity: 5, purchasePrice: 1 }, ctx.superAdmin)
+  const d = await prisma.dealer.create({ data: { name: 'MoveDealer', branchId: ctx.branchA.id } })
+  const given = await dealers.createDealerStockIn(d.id, { productId: p.id, branchId: ctx.branchA.id, quantity: 2, costPrice: 1 }, ctx.adminA.id, ctx.adminA)
+  await expectReject(dealers.updateDealerStockIn(d.id, given.id, { branchId: ctx.branchB.id, quantity: 2, costPrice: 1 }, ctx.adminA), /Access denied/)
+  assert.equal(await qty(p.id, ctx.branchB.id), 5, 'branch B stock untouched')
+  await dealers.updateDealerStockIn(d.id, given.id, { quantity: 3, costPrice: 1 }, ctx.adminA)
+  assert.equal(await qty(p.id, ctx.branchA.id), 2)
+  await expectReject(dealers.deleteDealerStockIn(d.id, given.id, ctx.adminB), /Access denied/)
+  await dealers.deleteDealerStockIn(d.id, given.id, ctx.adminA)
+  assert.equal(await qty(p.id, ctx.branchA.id), 5, 'all units back')
+})
+
+// ── Serial numbers — branch isolation and damage idempotency ─────────────────
+test('serials: dealer & product serial reads are branch-isolated; super admin sees all', async () => {
+  const serialSvc = await import('../src/modules/serial-numbers/serial.service.js')
+  const p = await products.createProduct({ name: 'SerIso', sku: sku(), hasSerialNumbers: true, branchIds: [ctx.branchA.id, ctx.branchB.id] }, ctx.superAdmin)
+  await stock.stockIn({ productId: p.id, branchId: ctx.branchA.id, quantity: 2, purchasePrice: 1, serialNumbers: ['SA-1', 'SA-2'] }, ctx.superAdmin)
+  await stock.stockIn({ productId: p.id, branchId: ctx.branchB.id, quantity: 1, purchasePrice: 1, serialNumbers: ['SB-1'] }, ctx.superAdmin)
+
+  // product serials: B-admin passing branch A's id gets only B rows
+  const names = (rows) => rows.map(r => r.serialNumber).sort()
+  assert.deepEqual(names(await serialSvc.getSerialsByProduct(p.id, ctx.branchA.id, undefined, ctx.adminB)), ['SB-1'], 'branchId query cannot widen scope')
+  assert.deepEqual(names(await serialSvc.getSerialsByProduct(p.id, undefined, undefined, ctx.adminA)), ['SA-1', 'SA-2'])
+  assert.deepEqual(names(await serialSvc.getSerialsByProduct(p.id, undefined, undefined, ctx.superAdmin)), ['SA-1', 'SA-2', 'SB-1'])
+  assert.deepEqual(names(await serialSvc.getSerialsByProduct(p.id, ctx.branchB.id, undefined, ctx.superAdmin)), ['SB-1'], 'super admin can filter')
+
+  // dealer serials
+  const dA = await prisma.dealer.create({ data: { name: 'SerDealerA', branchId: ctx.branchA.id } })
+  const sa1 = await prisma.serialNumber.findFirst({ where: { productId: p.id, serialNumber: 'SA-1' } })
+  await dealers.createDealerStockIn(dA.id, { productId: p.id, branchId: ctx.branchA.id, quantity: 1, costPrice: 1, serialNumberIds: [sa1.id] }, ctx.adminA.id, ctx.adminA)
+  assert.deepEqual(names(await serialSvc.getSerialsByDealer(dA.id, p.id, undefined, ctx.adminA)), ['SA-1'])
+  assert.deepEqual(names(await serialSvc.getSerialsByDealer(dA.id, p.id, undefined, ctx.superAdmin)), ['SA-1'])
+  await expectReject(serialSvc.getSerialsByDealer(dA.id, p.id, ctx.branchA.id, ctx.adminB), /Access denied/)
+  await expectReject(serialSvc.getSerialsByDealer('no-such-dealer', p.id, undefined, ctx.adminA), /not found/)
+  // staff of the same branch can still read (unchanged behaviour); staff of another branch cannot
+  assert.deepEqual(names(await serialSvc.getSerialsByDealer(dA.id, p.id, undefined, ctx.staffA)), ['SA-1'])
+})
+
+test('serials: mark damaged deducts stock exactly once under double-click and concurrency', async () => {
+  const serialSvc = await import('../src/modules/serial-numbers/serial.service.js')
+  const p = await products.createProduct({ name: 'SerDmg', sku: sku(), hasSerialNumbers: true }, ctx.adminA)
+  await stock.stockIn({ productId: p.id, branchId: ctx.branchA.id, quantity: 3, purchasePrice: 1, serialNumbers: ['DM-1', 'DM-2', 'DM-3'] }, ctx.adminA)
+  const [s1, s2, s3] = await prisma.serialNumber.findMany({ where: { productId: p.id }, orderBy: { serialNumber: 'asc' } })
+
+  // other-branch admin cannot damage A's serial
+  await expectReject(serialSvc.markSerialDamaged(s1.id, ctx.adminB), /Access denied/)
+  assert.equal(await qty(p.id, ctx.branchA.id), 3)
+
+  // double click: sequential repeat is rejected, stock moves once
+  await serialSvc.markSerialDamaged(s1.id, ctx.adminA)
+  await expectReject(serialSvc.markSerialDamaged(s1.id, ctx.adminA), /Cannot mark as damaged|already marked/)
+  assert.equal(await qty(p.id, ctx.branchA.id), 2)
+
+  // 8 concurrent requests on one serial → exactly one succeeds
+  const rs = await Promise.allSettled(Array.from({ length: 8 }, () => serialSvc.markSerialDamaged(s2.id, ctx.adminA)))
+  assert.equal(rs.filter(r => r.status === 'fulfilled').length, 1)
+  assert.equal(await qty(p.id, ctx.branchA.id), 1, 'deducted exactly once')
+  assert.equal((await prisma.serialNumber.findUnique({ where: { id: s2.id } })).status, 'DAMAGED')
+
+  // damage racing a sale of the same serial: only one wins, stock never negative
+  const race = await Promise.allSettled([
+    serialSvc.markSerialDamaged(s3.id, ctx.adminA),
+    invoices.createInvoice({ branchId: ctx.branchA.id, customerName: 'DmgRace', items: [{ productId: p.id, quantity: 1, sellingPrice: 1, serialNumberIds: [s3.id] }] }, ctx.adminA),
+  ])
+  assert.equal(race.filter(r => r.status === 'fulfilled').length, 1)
+  assert.equal(await qty(p.id, ctx.branchA.id), 0)
+})
+
+// ── Final invariant — no negative stock anywhere ─────────────────────────────
+test('invariant: no ProductStock row is negative', async () => {
+  assert.equal(await prisma.productStock.count({ where: { currentStock: { lt: 0 } } }), 0)
+})

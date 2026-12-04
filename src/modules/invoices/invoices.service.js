@@ -1,27 +1,25 @@
+import ExcelJS from 'exceljs'
 import prisma from '../../config/db.js'
 import { generateInvoiceNumber, resetInvoiceCounter } from '../../utils/generateInvoiceNo.js'
+import {
+  decrementBranchStock, incrementBranchStock, lockKey, lockRow, getEffectivePurchasePrice,
+  endOfMonthDate, dateOnly, startOfDayFromInput, endOfDayFromInput, STOCK_OUT_LINE_ORDER,
+} from '../../utils/stockLedger.js'
+import { getDealerProductBalance } from '../dealers/dealerInventory.js'
+import { notifyInventoryChanged } from '../../sse/sse.manager.js'
 
-export const createInvoice = async (data, user) => {
-  const {
-    branchId, customerName, customerPhone, customerEmail,
-    customerAddress, customerGST, items, discount = 0, notes, terms, date,
-    paymentMode = 'Cash',
-    dealerId = null,
-    labelId = null, 
-    isDealerInvoice = false,
-    invoiceNumber: customInvoiceNumber,
-  } = data
+// ────────────────────────────────────────────────────────────────────────────
+// Validation / normalisation shared by create + update
+// ────────────────────────────────────────────────────────────────────────────
 
+const assertBranchAccess = (user, branchId) => {
   if (user.role !== 'SUPER_ADMIN' && user.branchId !== branchId) {
     throw { statusCode: 403, message: 'Access denied to this branch.' }
   }
+}
 
-  if (dealerId) {
-    const dealer = await prisma.dealer.findUnique({ where: { id: dealerId } })
-    if (!dealer) throw { statusCode: 404, message: 'Dealer not found.' }
-  }
-
-  if (labelId) {
+async function validateLabel(labelId, branchId) {
+  if (!labelId) return
   const label = await prisma.label.findUnique({ where: { id: labelId } })
   if (!label) throw { statusCode: 404, message: 'Label not found.' }
   if (label.branchId && label.branchId !== branchId) {
@@ -29,105 +27,205 @@ export const createInvoice = async (data, user) => {
   }
 }
 
+async function validatePaymentMode(branchId, paymentMode) {
   const branchSettings = await prisma.settings.findUnique({ where: { branchId } })
   const customModes = branchSettings?.customPaymentModes ?? []
   if (customModes.length > 0 && !customModes.includes(paymentMode)) {
     throw { statusCode: 400, message: `Payment mode "${paymentMode}" is not configured for this branch.` }
   }
-
-   // Counter hamesha increment hoga (race-safe), taaki agli baar sahi next-number preview mile
-// Counter hamesha ek hi baar increment hoga (race-safe), taaki agli baar sahi next-number preview mile
-const generatedNumber = await generateInvoiceNumber(branchId)
-
-let invoiceNumber = generatedNumber
-if (customInvoiceNumber?.trim() && customInvoiceNumber.trim() !== generatedNumber) {
-  const dup = await prisma.invoice.findFirst({
-    where: { invoiceNumber: customInvoiceNumber.trim(), branchId },
-  })
-  if (dup) throw { statusCode: 400, message: `Invoice number "${customInvoiceNumber}" already exists.` }
-  invoiceNumber = customInvoiceNumber.trim()
 }
 
-  let subtotal = 0
-  let gstAmount = 0
-  const processedItems = []
-
-  for (const item of items) {
-    // Manual/historical free-text products ka productId null hoga
-    // Unke liye product lookup skip karo
-    if (!item.productId) {
-      // Manual product — no DB lookup needed
-       const itemTotal = item.sellingPrice * item.quantity
-  const effectiveGstRate = (item.gstRate !== undefined && item.gstRate !== null)
-    ? Number(item.gstRate)
-    : 0    
-
-  const itemGST = itemTotal * (effectiveGstRate / 100)
-  subtotal += itemTotal
-  gstAmount += itemGST
-  processedItems.push({ ...item, product: null, gstRate: effectiveGstRate })
-  continue
+/** Resolve invoice date + due date. Default due date = last day of the invoice's month. */
+function resolveDates(date, dueDate, fallbackDate) {
+  const invoiceDate = date ? new Date(date) : (fallbackDate ? new Date(fallbackDate) : new Date())
+  if (Number.isNaN(invoiceDate.getTime())) throw { statusCode: 400, message: 'Invalid invoice date.' }
+  const due = dueDate ? dateOnly(dueDate) : endOfMonthDate(invoiceDate)
+  if (Number.isNaN(due.getTime())) throw { statusCode: 400, message: 'Invalid due date.' }
+  if (due < dateOnly(invoiceDate)) {
+    throw { statusCode: 400, message: 'Due date cannot be earlier than the invoice date.' }
+  }
+  return { invoiceDate, dueDate: due }
 }
 
-   const product = await prisma.product.findUnique({ where: { id: item.productId } })
-if (!product) throw { statusCode: 404, message: `Product not found: ${item.productId}` }
-
-const itemTotal = item.sellingPrice * item.quantity
-const effectiveGstRate = (item.gstRate !== undefined && item.gstRate !== null)
-  ? Number(item.gstRate)
-  : product.gstRate
-const itemGST = itemTotal * (effectiveGstRate / 100)
-subtotal += itemTotal
-gstAmount += itemGST
-processedItems.push({ ...item, product, gstRate: effectiveGstRate })
+/** Validate items and compute totals. Products are looked up once (no N+1). */
+async function buildProcessedItems(items) {
+  if (!Array.isArray(items) || items.length === 0) {
+    throw { statusCode: 400, message: 'Invoice must have at least one item.' }
   }
 
+  const productIds = [...new Set(items.map(i => i.productId).filter(Boolean))]
+  const products = productIds.length
+    ? await prisma.product.findMany({ where: { id: { in: productIds } } })
+    : []
+  const productMap = new Map(products.map(p => [p.id, p]))
+
+  const seenSerials = new Set()
+  let subtotal = 0
+  let gstAmount = 0
+  const processedItems = items.map((item, index) => {
+    const quantity = Number(item.quantity)
+    const sellingPrice = Number(item.sellingPrice)
+    if (!Number.isInteger(quantity) || quantity <= 0) {
+      throw { statusCode: 400, message: `Row ${index + 1}: quantity must be a positive whole number.` }
+    }
+    if (!Number.isFinite(sellingPrice) || sellingPrice < 0) {
+      throw { statusCode: 400, message: `Row ${index + 1}: invalid rate.` }
+    }
+    for (const sid of item.serialNumberIds || []) {
+      if (seenSerials.has(sid)) throw { statusCode: 400, message: 'The same serial number is selected on more than one row.' }
+      seenSerials.add(sid)
+    }
+
+    let product = null
+    if (item.productId) {
+      product = productMap.get(item.productId)
+      if (!product) throw { statusCode: 404, message: `Product not found: ${item.productId}` }
+    } else if (!item.productName?.trim()) {
+      throw { statusCode: 400, message: `Row ${index + 1}: product name is required.` }
+    }
+
+    const gstRate = item.gstRate !== undefined && item.gstRate !== null
+      ? Number(item.gstRate)
+      : (product ? product.gstRate : 0)
+    const itemTotal = sellingPrice * quantity
+    subtotal += itemTotal
+    gstAmount += itemTotal * (gstRate / 100)
+    return { ...item, quantity, sellingPrice, product, gstRate, lineOrder: index }
+  })
+
+  return { processedItems, subtotal, gstAmount }
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// CREATE
+// ────────────────────────────────────────────────────────────────────────────
+
+export const createInvoice = async (data, user) => {
+  const {
+    branchId, customerName, customerPhone, customerEmail,
+    customerAddress, customerGST, items, discount = 0, notes, terms, date, dueDate,
+    paymentMode = 'Cash',
+    dealerId = null,
+    labelId = null,
+    invoiceNumber: customInvoiceNumber,
+    clientRequestId = null,
+  } = data
+
+  assertBranchAccess(user, branchId)
+
+  // Idempotency — a retried submit with the same key returns the original invoice
+  // instead of creating a second one (and deducting stock twice).
+  if (clientRequestId) {
+    const existing = await prisma.invoice.findUnique({ where: { clientRequestId }, select: { id: true } })
+    if (existing) return getInvoiceById(existing.id, user)
+  }
+
+  if (dealerId) {
+    const dealer = await prisma.dealer.findUnique({ where: { id: dealerId } })
+    if (!dealer) throw { statusCode: 404, message: 'Dealer not found.' }
+    // Branch isolation: a dealer invoice must use a dealer of the invoice's branch.
+    if (user.role !== 'SUPER_ADMIN' && dealer.branchId && dealer.branchId !== branchId)
+      throw { statusCode: 403, message: 'This dealer belongs to a different branch.' }
+    if (!dealer.isActive)
+      throw { statusCode: 400, message: 'This dealer is deactivated. New invoices cannot be created for it.' }
+  }
+  await validateLabel(labelId, branchId)
+  await validatePaymentMode(branchId, paymentMode)
+
+  const { invoiceDate, dueDate: resolvedDueDate } = resolveDates(date, dueDate)
+  const { processedItems, subtotal, gstAmount } = await buildProcessedItems(items)
   const totalAmount = subtotal + gstAmount - Number(discount)
 
-  const invoice = await prisma.$transaction(async (tx) => {
-    const inv = await tx.invoice.create({
-      data: {
-        invoiceNumber, branchId,
-        customerName, customerPhone, customerEmail,
-        customerAddress, customerGST,
-        subtotal, gstAmount,
-        discount: Number(discount),
-        totalAmount,
-        notes, terms,
-        paymentMode,
-        date: date ? new Date(date) : new Date(),
-        createdBy: user.id,
-        ...(dealerId && { dealerId }),
-         ...(labelId && { labelId }), 
-      },
-    }) 
+  if (customInvoiceNumber?.trim()) {
+    const dup = await prisma.invoice.findFirst({ where: { invoiceNumber: customInvoiceNumber.trim(), branchId } })
+    if (dup) throw { statusCode: 400, message: `Invoice number "${customInvoiceNumber}" already exists.` }
+  }
+  // Counter always advances once so the "next number" preview stays correct.
+  const generatedNumber = await generateInvoiceNumber(branchId)
+  const invoiceNumber = customInvoiceNumber?.trim() || generatedNumber
 
-    await processInvoiceItems(tx, {
-      inv, processedItems, dealerId, branchId,
-      customerName, customerPhone, customerEmail, customerAddress,
-      notes, date, user,
-    })
+  let invoice
+  try {
+    invoice = await prisma.$transaction(async (tx) => {
+      const inv = await tx.invoice.create({
+        data: {
+          invoiceNumber, branchId,
+          customerName, customerPhone, customerEmail,
+          customerAddress, customerGST,
+          subtotal, gstAmount,
+          discount: Number(discount),
+          totalAmount,
+          notes, terms,
+          paymentMode,
+          date: invoiceDate,
+          dueDate: resolvedDueDate,
+          createdBy: user.id,
+          ...(clientRequestId && { clientRequestId }),
+          ...(dealerId && { dealerId }),
+          ...(labelId && { labelId }),
+        },
+      })
 
-    return inv
-  },{ timeout: 30000, maxWait: 10000 })
+      await processInvoiceItems(tx, {
+        inv, processedItems, dealerId, branchId,
+        customerName, customerPhone, customerEmail, customerAddress,
+        notes, date: invoiceDate, user,
+      })
 
+      return inv
+    }, { timeout: 30000, maxWait: 10000 })
+  } catch (err) {
+    // Two identical submits racing: the loser hits the unique key → return the winner.
+    if (err?.code === 'P2002' && clientRequestId && String(err?.meta?.target ?? '').includes('clientRequestId')) {
+      const existing = await prisma.invoice.findUnique({ where: { clientRequestId }, select: { id: true } })
+      if (existing) return getInvoiceById(existing.id, user)
+    }
+    throw err
+  }
+
+  notifyInventoryChanged({ branchId, dealerId, reason: 'invoice_created' })
   return getInvoiceById(invoice.id, user)
 }
 
 // ────────────────────────────────────────────────────────────────────────────
-// Shared item-processing logic — used by BOTH createInvoice and updateInvoice
-// so that editing an invoice supports exactly the same things creating it does
-// (manual/free-text products, dealer historical stock, dealer transferred
-// serials, normal branch stock + serials).
+// Shared item-processing logic — used by BOTH createInvoice and updateInvoice.
+// Runs inside the invoice transaction, so any failure rolls back the invoice
+// and every stock/serial change together.
 // ────────────────────────────────────────────────────────────────────────────
 async function processInvoiceItems(tx, ctx) {
   const { inv, processedItems, dealerId, branchId, customerName, customerPhone, customerEmail, customerAddress, notes, date, user } = ctx
+  const saleDate = date ? new Date(date) : new Date()
+
+  // Dealer inventory is a derived balance (no single row to lock), so serialise
+  // all invoice writes for this dealer for the duration of the transaction.
+  if (dealerId) await lockKey(tx, `dealer:${dealerId}`)
 
   for (const item of processedItems) {
+    const label = item.product?.name || item.productName || 'item'
+    const purchasePrice = item.productId
+      ? await getEffectivePurchasePrice(tx, item.productId, saleDate, item.product?.purchasePrice ?? null)
+      : null
+
+    const baseStockOut = {
+      productId: item.productId || null,
+      productName: item.productId ? null : item.productName,
+      description: item.description || null,
+      mrp: item.mrp !== undefined && item.mrp !== null && item.mrp !== '' ? Number(item.mrp) : null,
+      branchId,
+      quantity: item.quantity,
+      sellingPrice: item.sellingPrice,
+      gstRate: item.gstRate,
+      customerName, customerPhone, customerEmail, customerAddress,
+      invoiceId: inv.id,
+      notes,
+      date: saleDate,
+      createdBy: user.id,
+      lineOrder: item.lineOrder ?? 0,
+      purchasePrice,
+    }
 
     // ── DEALER INVOICE PATH ────────────────────────────────────────────────
     if (dealerId) {
-
       const allSerialIds = item.serialNumberIds || []
 
       const transferredIds = []
@@ -137,12 +235,14 @@ async function processInvoiceItems(tx, ctx) {
       for (const sid of allSerialIds) {
         if (sid.startsWith('hist_')) {
           const parts = sid.split('_')
-          const histId = parts[1]
-          const sn = parts.slice(2).join('_')
-          manualEntries.push({ histId, sn })
+          manualEntries.push({ histId: parts[1], sn: parts.slice(2).join('_') })
         } else {
           transferredIds.push(sid)
         }
+      }
+
+      if (item.productId && allSerialIds.length && allSerialIds.length !== item.quantity) {
+        throw { statusCode: 400, message: `"${label}": ${allSerialIds.length} serial(s) selected but quantity is ${item.quantity}.` }
       }
 
       if (transferredIds.length) {
@@ -153,298 +253,181 @@ async function processInvoiceItems(tx, ctx) {
         for (const s of realSerials) {
           if (s.status === 'DEALER_HISTORICAL') {
             historicalIds.push(s.id)
-            const idx = transferredIds.indexOf(s.id)
-            if (idx !== -1) transferredIds.splice(idx, 1)
+            transferredIds.splice(transferredIds.indexOf(s.id), 1)
           }
         }
       }
 
-      // ── 1. TRANSFERRED serials ──────────────────────────────────────────
+      // ── 1. TRANSFERRED serials (given to this dealer, not yet billed) ─────
       if (transferredIds.length) {
-        const serials = await tx.serialNumber.findMany({
+        const dealerStockIns = await tx.stockIn.findMany({ where: { dealerId }, select: { id: true } })
+        const res = await tx.serialNumber.updateMany({
           where: {
             id: { in: transferredIds },
             status: 'TRANSFERRED',
-            OR: [
-              { dealerBillingStatus: 'UNBILLED' },
-              { dealerBillingStatus: null },
-            ],
+            stockInId: { in: dealerStockIns.map(s => s.id) },
+            ...(item.productId && { productId: item.productId }),
+            OR: [{ dealerBillingStatus: 'UNBILLED' }, { dealerBillingStatus: null }],
           },
+          data: { status: 'SOLD', dealerBillingStatus: 'BILLED', dealerInvoiceId: inv.id },
         })
-
-        if (serials.length !== transferredIds.length) {
-          throw {
-            statusCode: 400,
-            message: `Some serial numbers for "${item.product?.name || item.productName}" are already billed or not available.`,
-          }
+        if (res.count !== transferredIds.length) {
+          throw { statusCode: 400, message: `Some serial numbers for "${label}" are already billed, not with this dealer, or not available.` }
         }
-
-        const stockInIds = await tx.stockIn.findMany({
-          where: { dealerId },
-          select: { id: true },
-        })
-        const validStockInIds = new Set(stockInIds.map(s => s.id))
-        const invalidSerial = serials.find(s => !validStockInIds.has(s.stockInId))
-        if (invalidSerial) {
-          throw {
-            statusCode: 400,
-            message: `Serial number ${invalidSerial.serialNumber} does not belong to this dealer.`,
-          }
-        }
-
-        await tx.serialNumber.updateMany({
-          where: { id: { in: transferredIds } },
-          data: {
-            status: 'SOLD',
-            dealerBillingStatus: 'BILLED',
-            dealerInvoiceId: inv.id,
-          },
-        })
       }
 
-      // ── 2. DEALER_HISTORICAL serials ────────────────────────────────────
+      // ── 2. DEALER_HISTORICAL serials (linked past stock) ──────────────────
       if (historicalIds.length) {
         const historicalSerials = await tx.serialNumber.findMany({
+          where: { id: { in: historicalIds }, status: 'DEALER_HISTORICAL', historicalStock: { dealerId } },
+          select: { id: true, serialNumber: true, historicalStockId: true },
+        })
+        const res = await tx.serialNumber.updateMany({
           where: {
             id: { in: historicalIds },
             status: 'DEALER_HISTORICAL',
+            historicalStock: { dealerId },
+            OR: [{ dealerBillingStatus: 'UNBILLED' }, { dealerBillingStatus: null }],
           },
-          select: { id: true, serialNumber: true, historicalStockId: true, dealerBillingStatus: true },
+          data: { status: 'SOLD', dealerBillingStatus: 'BILLED', dealerInvoiceId: inv.id },
         })
-
-        if (historicalSerials.length !== historicalIds.length) {
-          throw { statusCode: 400, message: `Some historical serial numbers are not available.` }
+        if (res.count !== historicalIds.length || historicalSerials.length !== historicalIds.length) {
+          throw { statusCode: 400, message: 'Some historical serial numbers are already billed or not available.' }
         }
-
-        const alreadyBilled = historicalSerials.filter(s => s.dealerBillingStatus === 'BILLED')
-        if (alreadyBilled.length) {
-          throw { statusCode: 400, message: `Some historical serial numbers are already billed.` }
-        }
-
-        await tx.serialNumber.updateMany({
-          where: { id: { in: historicalIds } },
-          data: {
-            status: 'SOLD',
-            dealerBillingStatus: 'BILLED',
-            dealerInvoiceId: inv.id,
-          },
-        })
 
         const grouped = {}
         for (const s of historicalSerials) {
           if (!s.historicalStockId) continue
-          if (!grouped[s.historicalStockId]) grouped[s.historicalStockId] = []
-          grouped[s.historicalStockId].push(s.serialNumber)
+          ;(grouped[s.historicalStockId] ||= []).push(s.serialNumber)
         }
-       for (const [histId, sns] of Object.entries(grouped)) {
-  await tx.dealerHistoricalStock.update({
-    where: { id: histId },
-    data: {
-      usedSerialNumbers: { push: sns },
-    },
-  })
-}
+        for (const [histId, sns] of Object.entries(grouped)) {
+          await tx.dealerHistoricalStock.update({ where: { id: histId }, data: { usedSerialNumbers: { push: sns } } })
+        }
       }
 
       // ── 3. Manual free-text serials (hist_ prefix) ──────────────────────
       if (manualEntries.length) {
         const groupedManual = {}
-        for (const { histId, sn } of manualEntries) {
-          if (!groupedManual[histId]) groupedManual[histId] = []
-          groupedManual[histId].push(sn)
-        }
+        for (const { histId, sn } of manualEntries) (groupedManual[histId] ||= []).push(sn)
 
         for (const [histId, sns] of Object.entries(groupedManual)) {
           const sourceHist = await tx.dealerHistoricalStock.findFirst({
             where: { id: histId, dealerId },
-            select: { id: true, serialNumbers: true, usedSerialNumbers: true, quantity: true },
+            select: { id: true, serialNumbers: true, usedSerialNumbers: true },
           })
           if (!sourceHist) throw { statusCode: 400, message: 'Historical record not found.' }
-
           const usedSet = new Set(sourceHist.usedSerialNumbers || [])
           for (const sn of sns) {
-            if (!sourceHist.serialNumbers.includes(sn))
-              throw { statusCode: 400, message: `Serial ${sn} not found in historical record.` }
-            if (usedSet.has(sn))
-              throw { statusCode: 400, message: `Serial ${sn} already billed/used.` }
+            if (!sourceHist.serialNumbers.includes(sn)) throw { statusCode: 400, message: `Serial ${sn} not found in historical record.` }
+            if (usedSet.has(sn)) throw { statusCode: 400, message: `Serial ${sn} already billed/used.` }
           }
-
-          await tx.dealerHistoricalStock.update({
-    where: { id: histId },
-    data: {
-      usedSerialNumbers: { push: sns },
-    },
-          })
+          await tx.dealerHistoricalStock.update({ where: { id: histId }, data: { usedSerialNumbers: { push: sns } } })
         }
       }
 
-      // ── 3B. Real product WITHOUT serials — dealer balance check ─────────────
-     // ── 3B. Real product WITHOUT serials — dealer balance check ─────────────
-if (item.productId && !item.product?.hasSerialNumbers && allSerialIds.length === 0) {
-  const [givenAgg, returnedAgg, invoicedAgg] = await Promise.all([
-    tx.stockIn.aggregate({
-      where: { dealerId, productId: item.productId, origin: 'DEALER_SUPPLY' },
-      _sum: { quantity: true },
-    }),
-    tx.stockIn.aggregate({                                            // ✅ ADD
-      where: { dealerId, productId: item.productId, origin: 'SALES_RETURN' },
-      _sum: { quantity: true },
-    }),
-    tx.stockOut.aggregate({
-      where: { invoice: { dealerId }, productId: item.productId },
-      _sum: { quantity: true },
-    }),
-  ])
-  const histRows = await tx.dealerHistoricalStock.findMany({
-    where: { dealerId, productId: item.productId, type: 'IN' },
-    select: { quantity: true, usedQuantity: true },
-  })
+      // ── 3B. Real product sold without serials — dealer balance check ──────
+      if (item.productId && allSerialIds.length === 0) {
+        const { balance } = await getDealerProductBalance(tx, dealerId, item.productId)
+        if (item.quantity > balance) {
+          throw {
+            statusCode: 400,
+            message: `Insufficient dealer stock for "${label}". Available: ${Math.max(0, balance)}, requested: ${item.quantity}.`,
+          }
+        }
+      }
 
-  const histQty = histRows.reduce((s, h) => s + (h.quantity - (h.usedQuantity || 0)), 0)
-  const balance =
-    (givenAgg._sum.quantity || 0) -
-    (returnedAgg._sum.quantity || 0) +          // ✅ FIX — subtract returns
-    histQty -
-    (invoicedAgg._sum.quantity || 0)
+      // ── 4. Manual product WITHOUT serials — consume historical quantity ──
+      let historicalConsumption = []
+      if (!item.productId && allSerialIds.length === 0) {
+        const histRecords = await tx.dealerHistoricalStock.findMany({
+          where: { dealerId, productId: null, productName: item.productName, type: 'IN' },
+          orderBy: { date: 'asc' },
+        })
+        let remaining = item.quantity
+        for (const hist of histRecords) {
+          if (remaining <= 0) break
+          if (hist.serialNumbers?.length) continue // serial-tracked records are consumed by serial only
+          const available = hist.quantity - (hist.usedQuantity || 0)
+          if (available <= 0) continue
+          const deduct = Math.min(available, remaining)
+          await tx.dealerHistoricalStock.update({ where: { id: hist.id }, data: { usedQuantity: { increment: deduct } } })
+          historicalConsumption.push({ histId: hist.id, qty: deduct })
+          remaining -= deduct
+        }
+        if (remaining > 0) {
+          throw { statusCode: 400, message: `Insufficient dealer stock for "${item.productName}".` }
+        }
+      }
 
-  if (Number(item.quantity) > balance) {
-    throw {
-      statusCode: 400,
-      message: `Insufficient dealer stock for "${item.product?.name || item.productName}". Available: ${balance}, requested: ${item.quantity}.`,
+      await tx.stockOut.create({
+        data: {
+          ...baseStockOut,
+          manualSerialNumbers: manualEntries.map(e => e.sn),
+          manualConsumption: manualEntries,
+          historicalConsumption,
+        },
+      })
+      // NOTE: branch productStock is NOT decremented here — it was decremented when
+      // the stock was given to the dealer (createDealerStockIn).
+      continue
+    }
+
+    // ── NORMAL INVOICE PATH (branch stock) ─────────────────────────────────
+    if (!item.productId) {
+      // Free-text service/manual line — no stock involved.
+      await tx.stockOut.create({ data: baseStockOut })
+      continue
+    }
+
+    const serialIds = item.serialNumberIds || []
+    if (serialIds.length) {
+      if (serialIds.length !== item.quantity) {
+        throw { statusCode: 400, message: `"${label}": ${serialIds.length} serial(s) selected but quantity is ${item.quantity}.` }
+      }
+    } else if (item.product?.hasSerialNumbers) {
+      // Selling without serials is only allowed for units that have no serial
+      // record (legacy / bulk-uploaded stock).
+      const [stockRow, serialisedAvailable] = await Promise.all([
+        tx.productStock.findUnique({ where: { productId_branchId: { productId: item.productId, branchId } }, select: { currentStock: true } }),
+        tx.serialNumber.count({ where: { productId: item.productId, branchId, status: 'AVAILABLE' } }),
+      ])
+      const unserialised = Math.max(0, (stockRow?.currentStock ?? 0) - serialisedAvailable)
+      if (item.quantity > unserialised) {
+        throw { statusCode: 400, message: `Select serial numbers for "${label}".` }
+      }
+    }
+
+    // Atomic, race-safe deduction — rejects if stock is insufficient.
+    await decrementBranchStock(tx, { productId: item.productId, branchId, quantity: item.quantity, label })
+
+    const stockOut = await tx.stockOut.create({ data: baseStockOut })
+
+    if (serialIds.length) {
+      const res = await tx.serialNumber.updateMany({
+        where: { id: { in: serialIds }, status: 'AVAILABLE', branchId, productId: item.productId },
+        data: { status: 'SOLD', stockOutId: stockOut.id },
+      })
+      if (res.count !== serialIds.length) {
+        throw { statusCode: 400, message: `Some serial numbers for "${label}" are already sold or not in this branch.` }
+      }
     }
   }
 }
 
-   
-
-      // ── 4. Manual product WITHOUT serials — historical quantity deduct ──
-      if (!item.productId && allSerialIds.length === 0) {
-  const histRecords = await tx.dealerHistoricalStock.findMany({
-    where: { dealerId, productId: null, productName: item.productName, type: 'IN' },
-    orderBy: { date: 'asc' },
-  })
-  let remaining = Number(item.quantity)
-  const consumption = []   // ✅ track karo kis record se kitna liya — reversal ke liye zaroori
-  for (const hist of histRecords) {
-    if (remaining <= 0) break
-    const available = hist.quantity - (hist.usedQuantity || 0)
-    if (available <= 0) continue
-    const deduct = Math.min(available, remaining)
-    await tx.dealerHistoricalStock.update({
-      where: { id: hist.id },
-      data: { usedQuantity: { increment: deduct } },   // ✅ quantity static rahegi, sirf usedQuantity badhegi
-    })
-    consumption.push({ histId: hist.id, qty: deduct })
-    remaining -= deduct
-  }
-  if (remaining > 0) {
-    throw { statusCode: 400, message: `Insufficient historical stock for "${item.productName}".` }
-  }
-  item._historicalConsumption = consumption   // StockOut me save karne ke liye niche use hoga
-}
-
-      // ── StockOut record create ──────────────────────────────────────────
-      await tx.stockOut.create({
-        data: {
-          productId: item.productId || null,
-          productName: item.productId ? null : item.productName,
-          description: item.description || null,       
-          mrp: item.mrp !== undefined && item.mrp !== null ? Number(item.mrp) : null, 
-          branchId,
-          quantity: Number(item.quantity),
-          sellingPrice: Number(item.sellingPrice),
-          gstRate: item.gstRate,
-          customerName, customerPhone, customerEmail, customerAddress,
-          invoiceId: inv.id,
-          notes,
-          date: date ? new Date(date) : new Date(),
-          createdBy: user.id,
-          manualSerialNumbers: manualEntries.map(e => e.sn),  
-          manualConsumption: manualEntries,  
-          historicalConsumption: item._historicalConsumption || [],
-        },
-      })
-
-      // NOTE: productStock NOT decremented — already done at dealer StockIn time
-
-    } else {
-      // ── NORMAL INVOICE PATH ─────────────────────────────────────────────
-      if (!item.productId) {
-    await tx.stockOut.create({
-      data: {
-        productId: null,
-        productName: item.productName,
-          description: item.description || null,       
-        mrp: item.mrp !== undefined && item.mrp !== null ? Number(item.mrp) : null,
-        branchId,
-        quantity: Number(item.quantity),
-        sellingPrice: Number(item.sellingPrice),
-        gstRate: item.gstRate,
-        customerName, customerPhone, customerEmail, customerAddress,
-        invoiceId: inv.id,
-        notes,
-        date: date ? new Date(date) : new Date(),
-        createdBy: user.id,
-      },
-    })
-    continue
-  }
-
-  const stockOutData = {
-    productId: item.productId,
-      description: item.description || null,       
-    mrp: item.mrp !== undefined && item.mrp !== null ? Number(item.mrp) : null,
-    branchId,
-    quantity: Number(item.quantity),
-    sellingPrice: Number(item.sellingPrice),
-    gstRate: item.gstRate,
-    customerName, customerPhone, customerEmail, customerAddress,
-    invoiceId: inv.id,
-    notes,
-    date: date ? new Date(date) : new Date(),
-    createdBy: user.id,
-  }
-
-  const currentStock = await tx.productStock.findUnique({
-    where: { productId_branchId: { productId: item.productId, branchId } },
-  })
-  if (!currentStock || currentStock.currentStock < item.quantity) {
-    throw { statusCode: 400, message: `Insufficient stock for: ${item.product?.name}` }
-  }
-
-  const stockOut = await tx.stockOut.create({ data: stockOutData })
-
-  if (item.serialNumberIds?.length) {
-    await tx.serialNumber.updateMany({
-      where: { id: { in: item.serialNumberIds } },
-      data: { status: 'SOLD', stockOutId: stockOut.id },
-    })
-  }
-
-  await tx.productStock.update({
-    where: { productId_branchId: { productId: item.productId, branchId } },
-    data: { currentStock: { decrement: Number(item.quantity) } },
-  })
-}
-  }
-}
-
 // ────────────────────────────────────────────────────────────────────────────
-// Reverses everything an invoice's items did — inverse of processInvoiceItems.
-// Called at the start of updateInvoice (and reusable by deleteInvoice) so that
-// editing an invoice releases stock/serials exactly the same way deleting it
-// would, before the new items are applied.
+// Reverses everything an invoice's items did — exact inverse of
+// processInvoiceItems. Used by update (before re-applying) and delete.
 // ────────────────────────────────────────────────────────────────────────────
 async function reverseInvoiceItems(tx, existing) {
   const isDealerInvoice = !!existing.dealerId
 
   if (isDealerInvoice) {
-    // Real SerialNumber records linked to this invoice (TRANSFERRED-origin or DEALER_HISTORICAL-origin)
+    await lockKey(tx, `dealer:${existing.dealerId}`)
+
     const dealerSerials = await tx.serialNumber.findMany({
       where: { dealerInvoiceId: existing.id },
       select: { id: true, serialNumber: true, historicalStockId: true },
     })
-
     const transferredOrigin = dealerSerials.filter(s => !s.historicalStockId)
     const historicalOrigin  = dealerSerials.filter(s => !!s.historicalStockId)
 
@@ -455,73 +438,38 @@ async function reverseInvoiceItems(tx, existing) {
       })
     }
 
+    const removeUsedSerials = async (histId, sns) => {
+      const hist = await tx.dealerHistoricalStock.findUnique({ where: { id: histId }, select: { usedSerialNumbers: true } })
+      if (!hist) return
+      const remaining = (hist.usedSerialNumbers || []).filter(sn => !sns.includes(sn))
+      await tx.dealerHistoricalStock.update({ where: { id: histId }, data: { usedSerialNumbers: { set: remaining } } })
+    }
+
     if (historicalOrigin.length) {
       await tx.serialNumber.updateMany({
         where: { id: { in: historicalOrigin.map(s => s.id) } },
         data: { status: 'DEALER_HISTORICAL', dealerBillingStatus: 'UNBILLED', dealerInvoiceId: null },
       })
-
       const grouped = {}
-      for (const s of historicalOrigin) {
-        if (!grouped[s.historicalStockId]) grouped[s.historicalStockId] = []
-        grouped[s.historicalStockId].push(s.serialNumber)
-      }
-      for (const [histId, sns] of Object.entries(grouped)) {
-        const hist = await tx.dealerHistoricalStock.findUnique({
-          where: { id: histId },
-          select: { usedSerialNumbers: true },
-        })
-        const remaining = (hist?.usedSerialNumbers || []).filter(sn => !sns.includes(sn))
-        await tx.dealerHistoricalStock.update({
-          where: { id: histId },
-          data: { usedSerialNumbers: { set: remaining } },
-        })
-      }
+      for (const s of historicalOrigin) (grouped[s.historicalStockId] ||= []).push(s.serialNumber)
+      for (const [histId, sns] of Object.entries(grouped)) await removeUsedSerials(histId, sns)
     }
 
-    // ── Manual hist_ serials reverse karo — StockOut.manualSerialNumbers se track ──
-    // ── Manual serials reverse karo — histId-tagged manualConsumption se (productName guess nahi) ──
-const stockOutsWithManualConsumption = await tx.stockOut.findMany({
-  where: { invoiceId: existing.id },
-  select: { id: true, manualConsumption: true },
-})
-for (const so of stockOutsWithManualConsumption) {
-  const entries = Array.isArray(so.manualConsumption) ? so.manualConsumption : []
-  if (!entries.length) continue
+    const stockOuts = await tx.stockOut.findMany({
+      where: { invoiceId: existing.id },
+      select: { id: true, manualConsumption: true, historicalConsumption: true },
+    })
+    for (const so of stockOuts) {
+      const manual = Array.isArray(so.manualConsumption) ? so.manualConsumption : []
+      const grouped = {}
+      for (const { histId, sn } of manual) (grouped[histId] ||= []).push(sn)
+      for (const [histId, sns] of Object.entries(grouped)) await removeUsedSerials(histId, sns)
 
-  const grouped = {}
-  for (const { histId, sn } of entries) {
-    if (!grouped[histId]) grouped[histId] = []
-    grouped[histId].push(sn)
-  }
-  for (const [histId, sns] of Object.entries(grouped)) {
-    const hist = await tx.dealerHistoricalStock.findUnique({
-      where: { id: histId },
-      select: { usedSerialNumbers: true },
-    })
-    const remaining = (hist?.usedSerialNumbers || []).filter(sn => !sns.includes(sn))
-    await tx.dealerHistoricalStock.update({
-      where: { id: histId },
-      data: { usedSerialNumbers: { set: remaining } },
-    })
-  }
-}
-
-    // ── Non-serial manual product consumption reverse karo ──
-    const stockOutsWithHistConsumption = await tx.stockOut.findMany({
-      where: { invoiceId: existing.id, NOT: { historicalConsumption: { equals: null } } },
-      select: { id: true, historicalConsumption: true },
-    })
-    for (const so of stockOutsWithHistConsumption) {
-      const entries = so.historicalConsumption || []
-      for (const { histId, qty } of entries) {
-        await tx.dealerHistoricalStock.update({
-          where: { id: histId },
-          data: { usedQuantity: { decrement: qty } },
-        })
+      const hist = Array.isArray(so.historicalConsumption) ? so.historicalConsumption : []
+      for (const { histId, qty } of hist) {
+        await tx.dealerHistoricalStock.updateMany({ where: { id: histId }, data: { usedQuantity: { decrement: qty } } })
       }
     }
-
   } else {
     for (const stockOut of existing.stockOuts) {
       if (stockOut.serialNumbers.length > 0) {
@@ -531,10 +479,7 @@ for (const so of stockOutsWithManualConsumption) {
         })
       }
       if (stockOut.productId) {
-        await tx.productStock.update({
-          where: { productId_branchId: { productId: stockOut.productId, branchId: existing.branchId } },
-          data: { currentStock: { increment: stockOut.quantity } },
-        })
+        await incrementBranchStock(tx, { productId: stockOut.productId, branchId: existing.branchId, quantity: stockOut.quantity })
       }
     }
   }
@@ -542,16 +487,27 @@ for (const so of stockOutsWithManualConsumption) {
   await tx.stockOut.deleteMany({ where: { invoiceId: existing.id } })
 }
 
+/**
+ * Lock the invoice row and re-read it inside the transaction. Reversal must use
+ * this fresh copy: with a copy read before the transaction, two concurrent edits
+ * would both reverse the same original lines and restore stock twice.
+ */
+async function lockAndLoadInvoice(tx, id) {
+  if (!(await lockRow(tx, 'invoice', id))) return null
+  return tx.invoice.findUnique({ where: { id }, include: { stockOuts: { include: { serialNumbers: true } } } })
+}
 
+// ────────────────────────────────────────────────────────────────────────────
+// READ
+// ────────────────────────────────────────────────────────────────────────────
 
 export const getInvoiceById = async (id, user) => {
   const invoice = await prisma.invoice.findUnique({
     where: { id },
     include: {
       stockOuts: {
+        orderBy: STOCK_OUT_LINE_ORDER,
         include: {
-          // product relation optional — manual items ke liye null aayega.
-          // productName field (StockOut.productName) manual items ka naam carry karta hai.
           product: { include: { category: true } },
           serialNumbers: { select: { id: true, serialNumber: true } },
         },
@@ -559,9 +515,6 @@ export const getInvoiceById = async (id, user) => {
       dealer: {
         select: { id: true, name: true, phone: true, email: true, address: true, city: true, state: true, gstNumber: true },
       },
-      // dealer-invoice serials are linked via dealerInvoiceId (not stockOutId),
-      // so the frontend needs this to know which serials are already billed
-      // on this invoice for each dealer product.
       dealerSerials: {
         select: { id: true, serialNumber: true, productId: true, historicalStockId: true },
       },
@@ -569,27 +522,36 @@ export const getInvoiceById = async (id, user) => {
     },
   })
   if (!invoice) throw { statusCode: 404, message: 'Invoice not found.' }
-  if (user.role !== 'SUPER_ADMIN' && invoice.branchId !== user.branchId) {
-    throw { statusCode: 403, message: 'Access denied.' }
-  }
+  assertBranchAccess(user, invoice.branchId)
 
   const branch = await prisma.branch.findUnique({
     where: { id: invoice.branchId },
     include: { settings: true },
   })
 
-  return { ...invoice, branch }
+  return stripCostForUser({ ...invoice, branch }, user)
 }
 
-export const getAllInvoices = async (user, { page = 1, limit = 20, branchId, startDate, endDate, search, dealerId, labelId } = {}) => {
-  const skip = (page - 1) * limit
-  const where = {}
+/** Purchase (cost) prices are visible to admins only. */
+const canSeeCost = (user) => user.role === 'SUPER_ADMIN' || user.role === 'BRANCH_ADMIN'
+function stripCostForUser(invoice, user) {
+  if (canSeeCost(user)) return invoice
+  return {
+    ...invoice,
+    stockOuts: invoice.stockOuts.map(({ purchasePrice, product, ...so }) => ({
+      ...so,
+      product: product ? (({ purchasePrice: _pp, ...p }) => p)(product) : product,
+    })),
+  }
+}
 
+function buildInvoiceWhere(user, { branchId, startDate, endDate, search, dealerId, labelId } = {}) {
+  const where = {}
   if (user.role !== 'SUPER_ADMIN') where.branchId = user.branchId
   else if (branchId) where.branchId = branchId
 
   if (dealerId) where.dealerId = dealerId
-  if (labelId) where.labelId = labelId 
+  if (labelId) where.labelId = labelId
 
   if (search) where.OR = [
     { invoiceNumber: { contains: search, mode: 'insensitive' } },
@@ -598,18 +560,29 @@ export const getAllInvoices = async (user, { page = 1, limit = 20, branchId, sta
   ]
   if (startDate || endDate) {
     where.date = {}
-    if (startDate) where.date.gte = new Date(startDate)
-    if (endDate) where.date.lte = new Date(endDate)
+    if (startDate) where.date.gte = startOfDayFromInput(startDate)
+    if (endDate) where.date.lte = endOfDayFromInput(endDate)
   }
+  return where
+}
+
+export const getAllInvoices = async (user, { page = 1, limit = 20, ...filters } = {}) => {
+  const skip = (page - 1) * limit
+  const where = buildInvoiceWhere(user, filters)
 
   const [invoices, total] = await Promise.all([
     prisma.invoice.findMany({
       where, skip, take: Number(limit),
       include: {
-        stockOuts: { select: { id: true, quantity: true, productName: true,  description: true, mrp: true,       
-            sellingPrice: true,  product: { select: { name: true } } } },
+        stockOuts: {
+          orderBy: STOCK_OUT_LINE_ORDER,
+          select: {
+            id: true, quantity: true, productName: true, description: true, mrp: true,
+            sellingPrice: true, product: { select: { name: true } },
+          },
+        },
         dealer: { select: { id: true, name: true } },
-        label: { select: { id: true, name: true, color: true } }, 
+        label: { select: { id: true, name: true, color: true } },
       },
       orderBy: { date: 'desc' },
     }),
@@ -619,101 +592,62 @@ export const getAllInvoices = async (user, { page = 1, limit = 20, branchId, sta
   return { invoices, pagination: { total, page: Number(page), limit: Number(limit), pages: Math.ceil(total / limit) } }
 }
 
+// ────────────────────────────────────────────────────────────────────────────
+// UPDATE
+// ────────────────────────────────────────────────────────────────────────────
 
 export const updateInvoice = async (id, data, user) => {
-    const existing = await prisma.invoice.findUnique({
+  const existing = await prisma.invoice.findUnique({
     where: { id },
-    include: {
-      stockOuts: { include: { serialNumbers: true } },
-    },
+    include: { stockOuts: { include: { serialNumbers: true } } },
   })
   if (!existing) throw { statusCode: 404, message: 'Invoice not found.' }
-  if (user.role !== 'SUPER_ADMIN' && existing.branchId !== user.branchId) {
-    throw { statusCode: 403, message: 'Access denied.' }
-  }
+  assertBranchAccess(user, existing.branchId)
 
   const {
     customerName, customerPhone, customerEmail,
     customerAddress, customerGST, items, discount = 0,
-    notes, terms, date, paymentMode = 'Cash',
+    notes, terms, date, dueDate, paymentMode = 'Cash',
     invoiceNumber: newInvoiceNumber,
   } = data
 
   const branchId = existing.branchId
   const dealerId = data.dealerId !== undefined ? (data.dealerId || null) : (existing.dealerId || null)
-  const labelId  = data.labelId !== undefined ? (data.labelId || null) : (existing.labelId || null)   
+  const labelId  = data.labelId !== undefined ? (data.labelId || null) : (existing.labelId || null)
 
-  if (labelId) {
-  const label = await prisma.label.findUnique({ where: { id: labelId } })
-  if (!label) throw { statusCode: 404, message: 'Label not found.' }
-  if (label.branchId && label.branchId !== branchId) {
-    throw { statusCode: 400, message: 'Label does not belong to this branch.' }
-  }
-}
-
-
+  await validateLabel(labelId, branchId)
   if (dealerId) {
     const dealer = await prisma.dealer.findUnique({ where: { id: dealerId } })
     if (!dealer) throw { statusCode: 404, message: 'Dealer not found.' }
+    // Branch isolation: a dealer invoice must use a dealer of the invoice's branch.
+    if (user.role !== 'SUPER_ADMIN' && dealer.branchId && dealer.branchId !== branchId)
+      throw { statusCode: 403, message: 'This dealer belongs to a different branch.' }
   }
+  await validatePaymentMode(branchId, paymentMode)
 
-  const branchSettings = await prisma.settings.findUnique({ where: { branchId } })
-  const customModes = branchSettings?.customPaymentModes ?? []
-  if (customModes.length > 0 && !customModes.includes(paymentMode)) {
-    throw { statusCode: 400, message: `Payment mode "${paymentMode}" is not configured for this branch.` }
-  }
-
-  // ✅ Invoice number change ho raha hai to duplicate check karo — ab sab declared hai
   let invoiceNumberToSave = existing.invoiceNumber
   if (newInvoiceNumber?.trim() && newInvoiceNumber.trim() !== existing.invoiceNumber) {
-    const dup = await prisma.invoice.findFirst({
-      where: { invoiceNumber: newInvoiceNumber.trim(), branchId, NOT: { id } },
-    })
+    const dup = await prisma.invoice.findFirst({ where: { invoiceNumber: newInvoiceNumber.trim(), branchId, NOT: { id } } })
     if (dup) throw { statusCode: 400, message: `Invoice number "${newInvoiceNumber}" already exists.` }
     invoiceNumberToSave = newInvoiceNumber.trim()
   }
 
-  if (!items || !items.length) {
-    throw { statusCode: 400, message: 'Invoice must have at least one item.' }
-  }
-
-  // ── Process new items (same rules as createInvoice — manual products
-  //    skip product lookup, real products are re-validated/re-priced) ──────
-  let subtotal = 0
-  let gstAmount = 0
-  const processedItems = []
-
-  for (const item of items) {
-    if (!item.productId) {
-      const itemTotal = item.sellingPrice * item.quantity
-      subtotal += itemTotal
-      const itemGST = itemTotal * ((item.gstRate || 0) / 100)
-      gstAmount += itemGST
-      processedItems.push({ ...item, product: null, gstRate: item.gstRate || 0 })
-      continue
-    }
-
-    const product = await prisma.product.findUnique({ where: { id: item.productId } })
-    if (!product) throw { statusCode: 404, message: `Product not found: ${item.productId}` }
-
-    const itemTotal = item.sellingPrice * item.quantity
-     const effectiveGstRate = (item.gstRate !== undefined && item.gstRate !== null)
-      ? Number(item.gstRate)
-      : product.gstRate
-
-    const itemGST = itemTotal * (effectiveGstRate / 100)
-    subtotal += itemTotal
-    gstAmount += itemGST
-    processedItems.push({ ...item, product, gstRate: effectiveGstRate })
-  }
-
+  // Keep an existing due date unless a new one is sent; old invoices without a
+  // due date get the default only if the caller sends nothing and we must validate.
+  const { invoiceDate, dueDate: resolvedDueDate } = resolveDates(
+    date, dueDate ?? (existing.dueDate ? existing.dueDate.toISOString() : null), existing.date,
+  )
+  const { processedItems, subtotal, gstAmount } = await buildProcessedItems(items)
   const totalAmount = subtotal + gstAmount - Number(discount)
 
   await prisma.$transaction(async (tx) => {
-    // STEP 1: undo whatever the old items did (stock/serials/historical qty)
-    await reverseInvoiceItems(tx, existing)
+    // STEP 1: undo whatever the old items did (stock/serials/historical qty),
+    // from a locked, fresh copy of the invoice.
+    const current = await lockAndLoadInvoice(tx, id)
+    if (!current) throw { statusCode: 404, message: 'Invoice not found.' }
+    await reverseInvoiceItems(tx, current)
 
-    // STEP 2: update the invoice row itself (name/price/GST/customer/etc.)
+    // STEP 2: update the invoice row
     await tx.invoice.update({
       where: { id },
       data: {
@@ -727,7 +661,10 @@ export const updateInvoice = async (id, data, user) => {
         notes: notes || null,
         terms: terms || null,
         paymentMode,
-        date: date ? new Date(date) : existing.date,
+        date: invoiceDate,
+        dueDate: resolvedDueDate,
+        dealerId,
+        labelId,
       },
     })
 
@@ -739,31 +676,51 @@ export const updateInvoice = async (id, data, user) => {
       branchId,
       customerName, customerPhone, customerEmail, customerAddress,
       notes: notes || null,
-      date: date ? new Date(date) : existing.date,
+      date: invoiceDate,
       user,
     })
   }, { timeout: 30000, maxWait: 10000 })
 
+  notifyInventoryChanged({ branchId, dealerId: dealerId || existing.dealerId, reason: 'invoice_updated' })
+  if (existing.dealerId && existing.dealerId !== dealerId) {
+    notifyInventoryChanged({ branchId, dealerId: existing.dealerId, reason: 'invoice_updated' })
+  }
   return getInvoiceById(id, user)
 }
+
+// ────────────────────────────────────────────────────────────────────────────
+// DELETE (= cancellation: reverses the stock effect exactly once)
+// ────────────────────────────────────────────────────────────────────────────
 
 export const deleteInvoice = async (id, user) => {
   const existing = await prisma.invoice.findUnique({
     where: { id },
-    include: {
-      stockOuts: { include: { serialNumbers: true } },
-    },
+    include: { stockOuts: { include: { serialNumbers: true } } },
   })
   if (!existing) throw { statusCode: 404, message: 'Invoice not found.' }
-  if (user.role !== 'SUPER_ADMIN' && existing.branchId !== user.branchId) {
-    throw { statusCode: 403, message: 'Access denied.' }
-  }
+  assertBranchAccess(user, existing.branchId)
 
   await prisma.$transaction(async (tx) => {
-    await reverseInvoiceItems(tx, existing)
-    await tx.invoice.delete({ where: { id } })
-  })
+    // Lock + fresh read: a concurrent edit or delete is serialised behind us.
+    const current = await lockAndLoadInvoice(tx, id)
+    if (!current) throw { statusCode: 409, message: 'Invoice was already deleted.' }
+    // Audit trail — the invoice row is removed, so keep a full snapshot.
+    await tx.activityLog.create({
+      data: {
+        userId: user.id,
+        branchId: current.branchId,
+        action: 'INVOICE_DELETED',
+        module: 'INVOICES',
+        details: JSON.parse(JSON.stringify(current)),
+      },
+    })
+    await reverseInvoiceItems(tx, current)
+    // deleteMany + count check: if two delete requests race, only one reverses stock.
+    const res = await tx.invoice.deleteMany({ where: { id } })
+    if (res.count !== 1) throw { statusCode: 409, message: 'Invoice was already deleted.' }
+  }, { timeout: 30000, maxWait: 10000 })
 
+  notifyInventoryChanged({ branchId: existing.branchId, dealerId: existing.dealerId, reason: 'invoice_deleted' })
   return { message: 'Invoice deleted successfully.' }
 }
 
@@ -809,4 +766,153 @@ export const bulkAssignLabel = async (invoiceIds, labelId, user) => {
     message: labelId ? 'Label assigned successfully.' : 'Label removed successfully.',
     count: invoiceIds.length,
   }
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// EXCEL EXPORT — same filters + branch scoping as the invoice list
+// ────────────────────────────────────────────────────────────────────────────
+
+const EXPORT_MAX_INVOICES = 20000
+
+/** Batched, read-only purchase-price lookup for lines created before the snapshot column existed. */
+async function buildHistoricalCostResolver(lines) {
+  const productIds = [...new Set(lines.filter(l => l.purchasePrice == null && l.productId).map(l => l.productId))]
+  if (!productIds.length) return () => null
+  const [history, purchases, products] = await Promise.all([
+    prisma.productPriceHistory.findMany({ where: { productId: { in: productIds } }, orderBy: { effectiveFrom: 'asc' } }),
+    prisma.stockIn.findMany({ where: { productId: { in: productIds }, origin: 'PURCHASE' }, select: { productId: true, date: true, purchasePrice: true }, orderBy: { date: 'asc' } }),
+    prisma.product.findMany({ where: { id: { in: productIds } }, select: { id: true, purchasePrice: true } }),
+  ])
+  const group = (rows, dateKey) => {
+    const m = new Map()
+    for (const r of rows) (m.get(r.productId) || m.set(r.productId, []).get(r.productId)).push({ at: new Date(r[dateKey]), price: r.purchasePrice })
+    return m
+  }
+  const histMap = group(history, 'effectiveFrom')
+  const purchaseMap = group(purchases, 'date')
+  const current = new Map(products.map(p => [p.id, p.purchasePrice]))
+  const latestBefore = (arr, at) => {
+    let found = null
+    for (const r of arr || []) { if (r.at <= at) found = r.price; else break }
+    return found
+  }
+  return (productId, at) => latestBefore(histMap.get(productId), at) ?? latestBefore(purchaseMap.get(productId), at) ?? current.get(productId) ?? null
+}
+
+export const exportInvoicesExcel = async (user, filters = {}) => {
+  const where = buildInvoiceWhere(user, filters)
+  const showCost = canSeeCost(user)
+
+  const invoices = await prisma.invoice.findMany({
+    where,
+    take: EXPORT_MAX_INVOICES,
+    orderBy: { date: 'desc' },
+    include: {
+      stockOuts: {
+        orderBy: STOCK_OUT_LINE_ORDER,
+        select: {
+          productId: true, productName: true, description: true, quantity: true, mrp: true,
+          sellingPrice: true, gstRate: true, purchasePrice: true,
+          product: { select: { name: true, sku: true } },
+        },
+      },
+      dealer: { select: { name: true } },
+      label: { select: { name: true } },
+    },
+  })
+  const branchIds = [...new Set(invoices.map(i => i.branchId))]
+  const branches = await prisma.branch.findMany({ where: { id: { in: branchIds } }, select: { id: true, name: true } })
+  const branchName = new Map(branches.map(b => [b.id, b.name]))
+
+  const allLines = invoices.flatMap(inv => inv.stockOuts)
+  const resolveCost = showCost ? await buildHistoricalCostResolver(allLines) : () => null
+
+  const wb = new ExcelJS.Workbook()
+  wb.creator = 'Inventory Management System'
+  wb.created = new Date()
+  const NOT_TRACKED = 'Not tracked'
+  const money = '#,##0.00'
+  const dateFmt = 'dd-mm-yyyy'
+
+  const styleSheet = (ws) => {
+    ws.getRow(1).font = { bold: true, color: { argb: 'FFFFFFFF' } }
+    ws.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF4F46E5' } }
+    ws.getRow(1).alignment = { vertical: 'middle' }
+    ws.views = [{ state: 'frozen', ySplit: 1 }]
+    ws.autoFilter = { from: { row: 1, column: 1 }, to: { row: 1, column: ws.columns.length } }
+  }
+
+  // Sheet 1 — one row per invoice
+  const s1 = wb.addWorksheet('Invoices')
+  s1.columns = [
+    { header: 'Invoice Number', key: 'no', width: 20 },
+    { header: 'Invoice Date', key: 'date', width: 13, style: { numFmt: dateFmt } },
+    { header: 'Due Date', key: 'due', width: 13, style: { numFmt: dateFmt } },
+    { header: 'Customer', key: 'customer', width: 26 },
+    { header: 'Dealer Name', key: 'dealer', width: 22 },
+    { header: 'Branch', key: 'branch', width: 18 },
+    { header: 'Items', key: 'items', width: 8 },
+    { header: 'Subtotal', key: 'subtotal', width: 13, style: { numFmt: money } },
+    { header: 'GST', key: 'gst', width: 12, style: { numFmt: money } },
+    { header: 'Discount', key: 'discount', width: 12, style: { numFmt: money } },
+    { header: 'Total Amount', key: 'total', width: 14, style: { numFmt: money } },
+    { header: 'Paid Amount', key: 'paid', width: 13 },
+    { header: 'Remaining Balance', key: 'balance', width: 17 },
+    { header: 'Payment Status', key: 'status', width: 15 },
+    { header: 'Payment Mode', key: 'mode', width: 14 },
+    { header: 'Label', key: 'label', width: 14 },
+  ]
+  for (const inv of invoices) {
+    s1.addRow({
+      no: inv.invoiceNumber, date: inv.date, due: inv.dueDate ?? null,
+      customer: inv.customerName ?? '', dealer: inv.dealer?.name ?? '', branch: branchName.get(inv.branchId) ?? '',
+      items: inv.stockOuts.length, subtotal: inv.subtotal, gst: inv.gstAmount, discount: inv.discount, total: inv.totalAmount,
+      paid: NOT_TRACKED, balance: NOT_TRACKED, status: NOT_TRACKED,
+      mode: inv.paymentMode ?? '', label: inv.label?.name ?? '',
+    })
+  }
+  styleSheet(s1)
+
+  // Sheet 2 — one row per invoice line
+  const s2 = wb.addWorksheet('Line Items')
+  s2.columns = [
+    { header: 'Invoice Number', key: 'no', width: 20 },
+    { header: 'Invoice Date', key: 'date', width: 13, style: { numFmt: dateFmt } },
+    { header: 'Due Date', key: 'due', width: 13, style: { numFmt: dateFmt } },
+    { header: 'Dealer Name', key: 'dealer', width: 22 },
+    { header: 'Branch', key: 'branch', width: 18 },
+    { header: 'Product Name', key: 'product', width: 30 },
+    { header: 'Quantity', key: 'qty', width: 10 },
+    { header: 'MRP', key: 'mrp', width: 12, style: { numFmt: money } },
+    ...(showCost ? [{ header: 'Purchase Price', key: 'cost', width: 14, style: { numFmt: money } }] : []),
+    { header: 'Selling Price', key: 'rate', width: 13, style: { numFmt: money } },
+    { header: 'Line Amount', key: 'amount', width: 13, style: { numFmt: money } },
+    { header: 'GST %', key: 'gstRate', width: 8 },
+    { header: 'GST Amount', key: 'gst', width: 12, style: { numFmt: money } },
+    { header: 'Line Total (incl. GST)', key: 'lineTotal', width: 20, style: { numFmt: money } },
+    { header: 'Invoice Discount', key: 'discount', width: 15, style: { numFmt: money } },
+    { header: 'Invoice Total', key: 'total', width: 14, style: { numFmt: money } },
+    { header: 'Payment Status', key: 'status', width: 15 },
+  ]
+  for (const inv of invoices) {
+    inv.stockOuts.forEach((so, i) => {
+      const amount = so.sellingPrice * so.quantity
+      const gst = amount * ((so.gstRate || 0) / 100)
+      s2.addRow({
+        no: inv.invoiceNumber, date: inv.date, due: inv.dueDate ?? null,
+        dealer: inv.dealer?.name ?? '', branch: branchName.get(inv.branchId) ?? '',
+        product: so.product?.name ?? so.productName ?? '', qty: so.quantity,
+        mrp: so.mrp ?? null,
+        ...(showCost && { cost: so.purchasePrice ?? (so.productId ? resolveCost(so.productId, new Date(inv.date)) : null) }),
+        rate: so.sellingPrice, amount, gstRate: so.gstRate || 0, gst, lineTotal: amount + gst,
+        // Invoice-level values only on the first line to avoid double-counting in sums.
+        discount: i === 0 ? inv.discount : null,
+        total: i === 0 ? inv.totalAmount : null,
+        status: NOT_TRACKED,
+      })
+    })
+  }
+  styleSheet(s2)
+
+  return { workbook: wb, count: invoices.length, truncated: invoices.length === EXPORT_MAX_INVOICES }
 }

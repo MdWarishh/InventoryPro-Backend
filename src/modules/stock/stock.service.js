@@ -1,445 +1,425 @@
 import prisma from '../../config/db.js'
 import { sendLowStockNotification } from '../notifications/notifications.service.js'
+import {
+  decrementBranchStock, incrementBranchStock, recordPurchasePrice, getEffectivePurchasePrice,
+  startOfDayFromInput, endOfDayFromInput, lockRow,
+} from '../../utils/stockLedger.js'
+import { assertProductWritable } from '../products/products.service.js'
+import { notifyInventoryChanged } from '../../sse/sse.manager.js'
 
-// ─── helper: branch access check ─────────────────────────────────────────────
+// ─── helpers ─────────────────────────────────────────────────────────────────
 const checkBranchAccess = (user, branchId) => {
   if (user.role !== 'SUPER_ADMIN' && user.branchId !== branchId) {
     throw { statusCode: 403, message: 'Access denied to this branch.' }
   }
 }
 
+const normaliseSerials = (list) => {
+  const out = (list || []).map(s => String(s).trim().toUpperCase()).filter(Boolean)
+  const dup = out.find((s, i) => out.indexOf(s) !== i)
+  if (dup) throw { statusCode: 400, message: `Serial number "${dup}" is entered more than once.` }
+  return out
+}
+
+const canSeeCost = (user) => user?.role === 'SUPER_ADMIN' || user?.role === 'BRANCH_ADMIN'
+
+// Lock a row and confirm it is unchanged since it was read outside the transaction.
+// Otherwise two concurrent edits would both apply the same quantity difference.
+async function lockUnchanged(tx, kind, id, readQty, freshQty) {
+  if (!(await lockRow(tx, kind, id))) throw { statusCode: 404, message: 'Record not found. It may have been deleted.' }
+  if ((await freshQty()) !== readQty) throw { statusCode: 409, message: 'This record was changed by someone else. Reload and try again.' }
+}
+
+const parsePositiveInt = (value, label = 'Quantity') => {
+  const n = Number(value)
+  if (!Number.isInteger(n) || n <= 0) throw { statusCode: 400, message: `${label} must be a positive whole number.` }
+  return n
+}
+
+const parsePrice = (value, label) => {
+  const n = Number(value)
+  if (!Number.isFinite(n) || n < 0) throw { statusCode: 400, message: `${label} must be a valid amount.` }
+  return n
+}
+
+const stockInInclude = {
+  product: { select: { id: true, name: true, sku: true, brand: true, hasSerialNumbers: true } },
+  branch: { select: { id: true, name: true } },
+  dealer: { select: { id: true, name: true } },
+  serialNumbers: true,
+}
+
+async function maybeNotifyLowStock(product, branchId, userId) {
+  const updatedStock = await prisma.productStock.findUnique({
+    where: { productId_branchId: { productId: product.id, branchId } },
+  })
+  if (updatedStock && updatedStock.currentStock <= product.minStockAlert) {
+    const branch = await prisma.branch.findUnique({ where: { id: branchId }, select: { name: true } })
+    sendLowStockNotification(product, branch?.name, updatedStock.currentStock, userId).catch(console.error)
+  }
+}
+
 // ─── STOCK IN ─────────────────────────────────────────────────────────────────
 
 export const stockIn = async (data, user) => {
-  const { productId, branchId, quantity, purchasePrice, mrp, dealerId, sourceNote, referenceNo, date, serialNumbers } = data
-  // ✅ mrp destructure add kiya
-
+  const { productId, branchId, purchasePrice, mrp, dealerId, sourceNote, referenceNo, date } = data
   checkBranchAccess(user, branchId)
+
+  const quantity = parsePositiveInt(data.quantity)
+  const price = parsePrice(purchasePrice, 'Purchase price')
+  const serialNumbers = normaliseSerials(data.serialNumbers)
 
   const product = await prisma.product.findUnique({ where: { id: productId } })
   if (!product) throw { statusCode: 404, message: 'Product not found.' }
 
-  if (product.hasSerialNumbers && (!serialNumbers || serialNumbers.length === 0)) {
+  if (product.hasSerialNumbers && serialNumbers.length === 0) {
     throw { statusCode: 400, message: 'Serial numbers are required for this product.' }
   }
-  if (product.hasSerialNumbers && serialNumbers.length !== Number(quantity)) {
+  if (serialNumbers.length && serialNumbers.length !== quantity) {
     throw { statusCode: 400, message: `Number of serial numbers (${serialNumbers.length}) must match quantity (${quantity}).` }
   }
+
+  const stockDate = date ? new Date(date) : new Date()
 
   const result = await prisma.$transaction(async (tx) => {
     const stockInRecord = await tx.stockIn.create({
       data: {
-        productId, branchId,
-        quantity: Number(quantity),
-        purchasePrice: Number(purchasePrice),
-        mrp: Number(mrp) || 0,   // ✅ ADD
+        productId, branchId, quantity,
+        purchasePrice: price,
+        mrp: Number(mrp) || 0,
         dealerId: dealerId || null,
         sourceNote, referenceNo,
-        date: date ? new Date(date) : new Date(),
+        date: stockDate,
         createdBy: user.id,
       },
     })
 
-    if (serialNumbers?.length) {
+    if (serialNumbers.length) {
       const existing = await tx.serialNumber.findMany({
         where: { serialNumber: { in: serialNumbers }, productId },
+        select: { serialNumber: true },
       })
       if (existing.length > 0) {
-        const dups = existing.map(s => s.serialNumber).join(', ')
-        throw { statusCode: 409, message: `Duplicate serial numbers: ${dups}` }
+        throw { statusCode: 409, message: `Duplicate serial numbers: ${existing.map(s => s.serialNumber).join(', ')}` }
       }
-
       await tx.serialNumber.createMany({
-        data: serialNumbers.map(sn => ({
-          serialNumber: sn,
-          productId, branchId,
-          status: 'AVAILABLE',
-          stockInId: stockInRecord.id,
-        })),
+        data: serialNumbers.map(sn => ({ serialNumber: sn, productId, branchId, status: 'AVAILABLE', stockInId: stockInRecord.id })),
       })
     }
 
-    await tx.productStock.upsert({
-      where: { productId_branchId: { productId, branchId } },
-      update: { currentStock: { increment: Number(quantity) } },
-      create: { productId, branchId, currentStock: Number(quantity) },
-    })
+    await incrementBranchStock(tx, { productId, branchId, quantity })
 
-    await tx.product.update({
-      where: { id: productId },
-      data: { purchasePrice: Number(purchasePrice), mrp: Number(mrp) || 0 },  // ✅ mrp bhi add
+    // Version the purchase price instead of blindly overwriting it: a back-dated
+    // stock-in never replaces a newer price, and past sales keep their snapshot.
+    await recordPurchasePrice(tx, {
+      productId, branchId, purchasePrice: price, mrp: Number(mrp) || null,
+      effectiveFrom: stockDate, source: 'STOCK_IN', stockInId: stockInRecord.id, userId: user.id,
     })
 
     return stockInRecord
   })
 
-  return prisma.stockIn.findUnique({
-    where: { id: result.id },
-    include: {
-      product: { select: { id: true, name: true, sku: true, brand: true } },
-      branch: { select: { id: true, name: true } },
-      dealer: { select: { id: true, name: true } },
-      serialNumbers: true,
-    },
-  })
+  notifyInventoryChanged({ branchId, reason: 'stock_in' })
+  return prisma.stockIn.findUnique({ where: { id: result.id }, include: stockInInclude })
 }
 
 // ─── STOCK IN: UPDATE ─────────────────────────────────────────────────────────
+// Serial model for an edit:
+//   • editable serials  = serials of this record that are still AVAILABLE
+//   • fixed units       = quantity − editable serials (already sold, given to a
+//                         dealer, returned, or legacy units without a serial)
+// For serial-tracked records the quantity is derived: fixed units + the edited
+// serial list. Price / date / reference edits never require re-entering serials.
 
 export const updateStockIn = async (id, data, user) => {
-  const { quantity, purchasePrice, mrp, dealerId, sourceNote, referenceNo, date, serialNumbers } = data
-  // ✅ mrp destructure add kiya
+  const { purchasePrice, mrp, dealerId, sourceNote, referenceNo, date } = data
 
-  const existing = await prisma.stockIn.findUnique({
-    where: { id },
-    include: { serialNumbers: true },
-  })
+  const existing = await prisma.stockIn.findUnique({ where: { id }, include: { serialNumbers: true } })
   if (!existing) throw { statusCode: 404, message: 'Stock-in record not found.' }
-
   checkBranchAccess(user, existing.branchId)
 
-  if (existing.serialNumbers?.length) {
-    const soldSerials = existing.serialNumbers.filter(s => s.status === 'SOLD')
-    if (soldSerials.length > 0) {
-      throw {
-        statusCode: 400,
-        message: `Cannot edit: ${soldSerials.length} serial number(s) from this record have already been sold.`,
-      }
-    }
+  if (existing.origin !== 'PURCHASE') {
+    throw { statusCode: 400, message: 'This record was created by a dealer transaction. Edit it from the dealer page.' }
   }
 
   const product = await prisma.product.findUnique({ where: { id: existing.productId } })
+  const editable = existing.serialNumbers.filter(s => s.status === 'AVAILABLE')
+  const fixedUnits = existing.quantity - editable.length
+  const serialsSent = Array.isArray(data.serialNumbers)
+  const recordIsSerialised = existing.serialNumbers.length > 0 || (product.hasSerialNumbers && serialsSent && data.serialNumbers.length > 0)
 
-  const newQty = Number(quantity)
-  const oldQty = existing.quantity
-  const qtyDiff = newQty - oldQty
-
-  if (product.hasSerialNumbers) {
-    if (!serialNumbers || serialNumbers.length === 0) {
-      throw { statusCode: 400, message: 'Serial numbers are required for this product.' }
+  let newQty
+  let newSerials = null
+  if (recordIsSerialised) {
+    newSerials = serialsSent ? normaliseSerials(data.serialNumbers) : editable.map(s => s.serialNumber)
+    newQty = fixedUnits + newSerials.length
+    if (data.quantity !== undefined && data.quantity !== null && data.quantity !== '' && Number(data.quantity) !== newQty) {
+      throw {
+        statusCode: 400,
+        message: `Quantity for a serial-tracked record is ${fixedUnits} locked unit(s) + ${newSerials.length} serial(s) = ${newQty}. Add or remove serial numbers to change it.`,
+      }
     }
-    if (serialNumbers.length !== newQty) {
-      throw { statusCode: 400, message: `Serial numbers count (${serialNumbers.length}) must match quantity (${newQty}).` }
-    }
+    if (newQty <= 0) throw { statusCode: 400, message: 'A stock-in record must keep at least one unit. Delete it instead.' }
+  } else {
+    newQty = data.quantity !== undefined && data.quantity !== '' ? parsePositiveInt(data.quantity) : existing.quantity
   }
 
+  const price = purchasePrice !== undefined && purchasePrice !== '' ? parsePrice(purchasePrice, 'Purchase price') : existing.purchasePrice
+  const qtyDiff = newQty - existing.quantity
+  const newDate = date ? new Date(date) : existing.date
+
   const result = await prisma.$transaction(async (tx) => {
-    await tx.productStock.update({
-      where: { productId_branchId: { productId: existing.productId, branchId: existing.branchId } },
-      data: { currentStock: { increment: qtyDiff } },
-    })
-
-    if (product.hasSerialNumbers && serialNumbers?.length) {
-      await tx.serialNumber.deleteMany({
-        where: { stockInId: id, status: 'AVAILABLE' },
-      })
-
-      const duplicates = await tx.serialNumber.findMany({
-        where: { serialNumber: { in: serialNumbers }, productId: existing.productId },
-      })
-      if (duplicates.length > 0) {
-        const dups = duplicates.map(s => s.serialNumber).join(', ')
-        throw { statusCode: 409, message: `Duplicate serial numbers: ${dups}` }
-      }
-
-      await tx.serialNumber.createMany({
-        data: serialNumbers.map(sn => ({
-          serialNumber: sn,
-          productId: existing.productId,
-          branchId: existing.branchId,
-          status: 'AVAILABLE',
-          stockInId: id,
-        })),
-      })
+    await lockUnchanged(tx, 'stockIn', id, existing.quantity, async () =>
+      (await tx.stockIn.findUnique({ where: { id }, select: { quantity: true } }))?.quantity)
+    if (qtyDiff > 0) await incrementBranchStock(tx, { productId: existing.productId, branchId: existing.branchId, quantity: qtyDiff })
+    if (qtyDiff < 0) {
+      await decrementBranchStock(tx, { productId: existing.productId, branchId: existing.branchId, quantity: -qtyDiff, label: product.name })
+        .catch(() => { throw { statusCode: 400, message: `Cannot reduce quantity by ${-qtyDiff}: those units are no longer in branch stock.` } })
     }
 
-    await tx.product.update({
-      where: { id: existing.productId },
-      data: { purchasePrice: Number(purchasePrice), mrp: Number(mrp) || 0 },  // ✅ mrp bhi add
-    })
+    if (newSerials) {
+      const keep = new Set(newSerials)
+      const editableNames = new Set(editable.map(s => s.serialNumber))
+      const toRemove = editable.filter(s => !keep.has(s.serialNumber))
+      const toAdd = newSerials.filter(sn => !editableNames.has(sn))
+
+      if (toRemove.length) {
+        // Only ever deletes AVAILABLE serials of THIS record.
+        const res = await tx.serialNumber.deleteMany({ where: { id: { in: toRemove.map(s => s.id) }, stockInId: id, status: 'AVAILABLE' } })
+        if (res.count !== toRemove.length) throw { statusCode: 409, message: 'Some serial numbers were sold meanwhile. Reload and try again.' }
+      }
+      if (toAdd.length) {
+        const dups = await tx.serialNumber.findMany({
+          where: { serialNumber: { in: toAdd }, productId: existing.productId },
+          select: { serialNumber: true },
+        })
+        if (dups.length) throw { statusCode: 409, message: `Serial number already exists for this product: ${dups.map(d => d.serialNumber).join(', ')}` }
+        await tx.serialNumber.createMany({
+          data: toAdd.map(sn => ({ serialNumber: sn, productId: existing.productId, branchId: existing.branchId, status: 'AVAILABLE', stockInId: id })),
+        })
+      }
+    }
+
+    if (price !== existing.purchasePrice || (mrp !== undefined && Number(mrp) !== existing.mrp)) {
+      await recordPurchasePrice(tx, {
+        productId: existing.productId, branchId: existing.branchId, purchasePrice: price,
+        mrp: mrp !== undefined ? Number(mrp) || null : null,
+        effectiveFrom: newDate, source: 'STOCK_IN_EDIT', stockInId: id,
+        note: `Stock-in record corrected (was ₹${existing.purchasePrice})`, userId: user.id,
+      })
+    }
 
     return tx.stockIn.update({
       where: { id },
       data: {
         quantity: newQty,
-        purchasePrice: Number(purchasePrice),
-        mrp: Number(mrp) || 0,   // ✅ ADD
-        dealerId: dealerId || null,
-        sourceNote, referenceNo,
-        date: date ? new Date(date) : existing.date,
+        purchasePrice: price,
+        ...(mrp !== undefined && { mrp: Number(mrp) || 0 }),
+        ...(dealerId !== undefined && { dealerId: dealerId || null }),
+        ...(sourceNote !== undefined && { sourceNote }),
+        ...(referenceNo !== undefined && { referenceNo }),
+        date: newDate,
       },
     })
   })
 
-  return prisma.stockIn.findUnique({
-    where: { id: result.id },
-    include: {
-      product: { select: { id: true, name: true, sku: true, brand: true } },
-      branch: { select: { id: true, name: true } },
-      dealer: { select: { id: true, name: true } },
-      serialNumbers: true,
-    },
-  })
+  notifyInventoryChanged({ branchId: existing.branchId, reason: 'stock_in_updated' })
+  return prisma.stockIn.findUnique({ where: { id: result.id }, include: stockInInclude })
 }
+
 // ─── STOCK IN: DELETE ─────────────────────────────────────────────────────────
 
 export const deleteStockIn = async (id, user) => {
-  const existing = await prisma.stockIn.findUnique({
-    where: { id },
-    include: { serialNumbers: true },
-  })
+  const existing = await prisma.stockIn.findUnique({ where: { id }, include: { serialNumbers: true } })
   if (!existing) throw { statusCode: 404, message: 'Stock-in record not found.' }
-
   checkBranchAccess(user, existing.branchId)
 
-  const availableSerials = existing.serialNumbers.filter(s => s.status === 'AVAILABLE')
-  // Sold/Transferred serials already left the stock ledger at sale time,
-  // so we only decrement currentStock for units that are still sitting unsold.
-  const decrementQty = existing.serialNumbers.length > 0
-    ? availableSerials.length
-    : existing.quantity
-
-  const productStock = await prisma.productStock.findUnique({
-    where: { productId_branchId: { productId: existing.productId, branchId: existing.branchId } },
-  })
-  if (productStock && productStock.currentStock < decrementQty) {
+  if (existing.origin !== 'PURCHASE') {
+    throw { statusCode: 400, message: 'This record was created by a dealer transaction. Remove it from the dealer page.' }
+  }
+  const notAvailable = existing.serialNumbers.filter(s => s.status !== 'AVAILABLE')
+  if (notAvailable.length) {
+    // Deleting would erase serials that appear on invoices — keep history intact.
     throw {
       statusCode: 400,
-      message: `Cannot delete: current stock (${productStock.currentStock}) is less than unsold quantity (${decrementQty}).`,
+      message: `Cannot delete: ${notAvailable.length} serial number(s) from this record are already sold/transferred. Use "Remove unsold" instead.`,
     }
+  }
+  if (existing.serialNumbers.length && existing.serialNumbers.length < existing.quantity) {
+    throw { statusCode: 400, message: 'Cannot delete: some units of this record were already given to a dealer or sold. Use "Remove unsold" instead.' }
   }
 
   await prisma.$transaction(async (tx) => {
-    // Delete ALL serial numbers tied to this stockIn, regardless of status
-    await tx.serialNumber.deleteMany({ where: { stockInId: id } })
-
-    // Reverse stock only for units that were still unsold
-    if (decrementQty > 0) {
-      await tx.productStock.update({
-        where: { productId_branchId: { productId: existing.productId, branchId: existing.branchId } },
-        data: { currentStock: { decrement: decrementQty } },
-      })
-    }
-
+    await decrementBranchStock(tx, { productId: existing.productId, branchId: existing.branchId, quantity: existing.quantity, label: 'this product' })
+      .catch(() => { throw { statusCode: 400, message: 'Cannot delete: part of this stock has already been sold or moved.' } })
+    await tx.serialNumber.deleteMany({ where: { stockInId: id, status: 'AVAILABLE' } })
     await tx.stockIn.delete({ where: { id } })
   })
 
-  return { message: 'Stock-in record and all its serial numbers deleted successfully.' }
+  notifyInventoryChanged({ branchId: existing.branchId, reason: 'stock_in_deleted' })
+  return { message: 'Stock-in record and its serial numbers deleted successfully.' }
 }
 
-// ─── STOCK OUT ────────────────────────────────────────────────────────────────
+// ─── STOCK OUT (direct, without invoice) ─────────────────────────────────────
 
 export const stockOut = async (data, user) => {
-  const { productId, branchId, quantity, sellingPrice, customerName, customerPhone, customerEmail, customerAddress, serialNumberIds, invoiceId, notes, date } = data
-
+  const { productId, branchId, sellingPrice, customerName, customerPhone, customerEmail, customerAddress, serialNumberIds, invoiceId, notes, date } = data
   checkBranchAccess(user, branchId)
+  const quantity = parsePositiveInt(data.quantity)
 
   const product = await prisma.product.findUnique({ where: { id: productId } })
   if (!product) throw { statusCode: 404, message: 'Product not found.' }
 
-  const currentStock = await prisma.productStock.findUnique({
-    where: { productId_branchId: { productId, branchId } },
-  })
-
-  if (!currentStock || currentStock.currentStock < Number(quantity)) {
-    throw { statusCode: 400, message: `Insufficient stock. Available: ${currentStock?.currentStock || 0}` }
-  }
-
   if (product.hasSerialNumbers) {
     if (!serialNumberIds?.length) throw { statusCode: 400, message: 'Serial numbers must be selected for this product.' }
-    if (serialNumberIds.length !== Number(quantity)) {
-      throw { statusCode: 400, message: `Select exactly ${quantity} serial number(s).` }
-    }
+    if (serialNumberIds.length !== quantity) throw { statusCode: 400, message: `Select exactly ${quantity} serial number(s).` }
+  }
+  const saleDate = date ? new Date(date) : new Date()
+
+  // A direct stock-out may only be attached to a normal invoice of the same branch.
+  if (invoiceId) {
+    const inv = await prisma.invoice.findUnique({ where: { id: invoiceId }, select: { branchId: true, dealerId: true } })
+    if (!inv || inv.branchId !== branchId) throw { statusCode: 400, message: 'Invoice not found in this branch.' }
+    if (inv.dealerId) throw { statusCode: 400, message: 'Lines cannot be added to a dealer invoice from here. Edit the invoice instead.' }
   }
 
   const result = await prisma.$transaction(async (tx) => {
+    await decrementBranchStock(tx, { productId, branchId, quantity, label: product.name })
     const stockOutRecord = await tx.stockOut.create({
       data: {
-        productId, branchId,
-        quantity: Number(quantity),
+        productId, branchId, quantity,
         sellingPrice: Number(sellingPrice),
         customerName, customerPhone, customerEmail, customerAddress,
         invoiceId: invoiceId || null,
         notes,
-        date: date ? new Date(date) : new Date(),
+        date: saleDate,
         createdBy: user.id,
+        purchasePrice: await getEffectivePurchasePrice(tx, productId, saleDate, product.purchasePrice),
       },
     })
-
     if (serialNumberIds?.length) {
-      const serials = await tx.serialNumber.findMany({
-        where: { id: { in: serialNumberIds }, status: 'AVAILABLE', branchId },
-      })
-      if (serials.length !== serialNumberIds.length) {
-        throw { statusCode: 400, message: 'Some serial numbers are not available.' }
-      }
-
-      await tx.serialNumber.updateMany({
-        where: { id: { in: serialNumberIds } },
+      const res = await tx.serialNumber.updateMany({
+        where: { id: { in: serialNumberIds }, status: 'AVAILABLE', branchId, productId },
         data: { status: 'SOLD', stockOutId: stockOutRecord.id },
       })
+      if (res.count !== serialNumberIds.length) throw { statusCode: 400, message: 'Some serial numbers are not available.' }
     }
-
-    await tx.productStock.update({
-      where: { productId_branchId: { productId, branchId } },
-      data: { currentStock: { decrement: Number(quantity) } },
-    })
-
     return stockOutRecord
   })
 
-  const updatedStock = await prisma.productStock.findUnique({
-    where: { productId_branchId: { productId, branchId } },
-  })
-  if (updatedStock && updatedStock.currentStock <= product.minStockAlert) {
-    const branch = await prisma.branch.findUnique({ where: { id: branchId }, select: { name: true } })
-    sendLowStockNotification(product, branch?.name, updatedStock.currentStock, user.id).catch(console.error)
-  }
+  await maybeNotifyLowStock(product, branchId, user.id)
+  notifyInventoryChanged({ branchId, reason: 'stock_out' })
 
   return prisma.stockOut.findUnique({
     where: { id: result.id },
-    include: {
-      product: { select: { id: true, name: true, sku: true, brand: true } },
-      branch: { select: { id: true, name: true } },
-      serialNumbers: true,
-      invoice: true,
-    },
+    include: { product: { select: { id: true, name: true, sku: true, brand: true } }, branch: { select: { id: true, name: true } }, serialNumbers: true, invoice: true },
   })
+}
+
+/** Recalculate an invoice's totals from its remaining lines (after a line edit/delete). */
+async function recalcInvoiceTotals(tx, invoiceId) {
+  const inv = await tx.invoice.findUnique({ where: { id: invoiceId }, include: { stockOuts: true } })
+  if (!inv) return
+  const subtotal = inv.stockOuts.reduce((s, so) => s + so.sellingPrice * so.quantity, 0)
+  const gstAmount = inv.stockOuts.reduce((s, so) => s + so.sellingPrice * so.quantity * ((so.gstRate || 0) / 100), 0)
+  await tx.invoice.update({ where: { id: invoiceId }, data: { subtotal, gstAmount, totalAmount: subtotal + gstAmount - (inv.discount || 0) } })
+}
+
+async function assertEditableStockOut(existing) {
+  if (!existing.invoiceId) return null
+  const inv = await prisma.invoice.findUnique({ where: { id: existing.invoiceId }, select: { id: true, dealerId: true, _count: { select: { stockOuts: true } } } })
+  if (inv?.dealerId) {
+    throw { statusCode: 400, message: 'This line belongs to a dealer invoice. Edit or delete the invoice itself so dealer stock stays correct.' }
+  }
+  return inv
 }
 
 // ─── STOCK OUT: UPDATE ────────────────────────────────────────────────────────
 
 export const updateStockOut = async (id, data, user) => {
-  const { quantity, sellingPrice, customerName, customerPhone, customerEmail, customerAddress, serialNumberIds, invoiceId, notes, date } = data
+  const { sellingPrice, customerName, customerPhone, customerEmail, customerAddress, serialNumberIds, notes, date } = data
 
-  const existing = await prisma.stockOut.findUnique({
-    where: { id },
-    include: { serialNumbers: true },
-  })
+  const existing = await prisma.stockOut.findUnique({ where: { id }, include: { serialNumbers: true } })
   if (!existing) throw { statusCode: 404, message: 'Stock-out record not found.' }
-
   checkBranchAccess(user, existing.branchId)
+  if (!existing.productId) throw { statusCode: 400, message: 'Manual invoice lines can only be edited from the invoice.' }
+  await assertEditableStockOut(existing)
 
   const product = await prisma.product.findUnique({ where: { id: existing.productId } })
-  const newQty = Number(quantity)
-  const oldQty = existing.quantity
-  const qtyDiff = newQty - oldQty // positive = more sold, negative = less sold
+  const newQty = parsePositiveInt(data.quantity)
+  const qtyDiff = newQty - existing.quantity
 
-  if (product.hasSerialNumbers) {
+  if (product.hasSerialNumbers && existing.serialNumbers.length) {
     if (!serialNumberIds?.length) throw { statusCode: 400, message: 'Serial numbers are required.' }
-    if (serialNumberIds.length !== newQty) {
-      throw { statusCode: 400, message: `Select exactly ${newQty} serial number(s).` }
-    }
-  }
-
-  // Check enough stock available for the additional quantity (if increasing)
-  if (qtyDiff > 0) {
-    const productStock = await prisma.productStock.findUnique({
-      where: { productId_branchId: { productId: existing.productId, branchId: existing.branchId } },
-    })
-    if (!productStock || productStock.currentStock < qtyDiff) {
-      throw {
-        statusCode: 400,
-        message: `Insufficient stock to increase quantity. Available: ${productStock?.currentStock || 0}`,
-      }
-    }
+    if (serialNumberIds.length !== newQty) throw { statusCode: 400, message: `Select exactly ${newQty} serial number(s).` }
   }
 
   const result = await prisma.$transaction(async (tx) => {
-    // Reverse old serial numbers → AVAILABLE
-    if (existing.serialNumbers?.length) {
-      await tx.serialNumber.updateMany({
-        where: { stockOutId: id },
-        data: { status: 'AVAILABLE', stockOutId: null },
-      })
+    await lockUnchanged(tx, 'stockOut', id, existing.quantity, async () =>
+      (await tx.stockOut.findUnique({ where: { id }, select: { quantity: true } }))?.quantity)
+    if (existing.serialNumbers.length) {
+      await tx.serialNumber.updateMany({ where: { stockOutId: id }, data: { status: 'AVAILABLE', stockOutId: null } })
     }
-
-    // Apply new serial numbers if product requires
-    if (product.hasSerialNumbers && serialNumberIds?.length) {
-      const serials = await tx.serialNumber.findMany({
-        where: { id: { in: serialNumberIds }, status: 'AVAILABLE', branchId: existing.branchId },
-      })
-      if (serials.length !== serialNumberIds.length) {
-        throw { statusCode: 400, message: 'Some selected serial numbers are not available.' }
-      }
-      await tx.serialNumber.updateMany({
-        where: { id: { in: serialNumberIds } },
+    if (serialNumberIds?.length) {
+      const res = await tx.serialNumber.updateMany({
+        where: { id: { in: serialNumberIds }, status: 'AVAILABLE', branchId: existing.branchId, productId: existing.productId },
         data: { status: 'SOLD', stockOutId: id },
       })
+      if (res.count !== serialNumberIds.length) throw { statusCode: 400, message: 'Some selected serial numbers are not available.' }
     }
 
-    // Update productStock: reverse old qty, apply new qty → net = -qtyDiff
-    await tx.productStock.update({
-      where: { productId_branchId: { productId: existing.productId, branchId: existing.branchId } },
-      data: { currentStock: { increment: oldQty - newQty } },
-    })
+    if (qtyDiff > 0) await decrementBranchStock(tx, { productId: existing.productId, branchId: existing.branchId, quantity: qtyDiff, label: product.name })
+    if (qtyDiff < 0) await incrementBranchStock(tx, { productId: existing.productId, branchId: existing.branchId, quantity: -qtyDiff })
 
-    return tx.stockOut.update({
+    const updated = await tx.stockOut.update({
       where: { id },
       data: {
         quantity: newQty,
         sellingPrice: Number(sellingPrice),
         customerName, customerPhone, customerEmail, customerAddress,
-        invoiceId: invoiceId || null,
         notes,
         date: date ? new Date(date) : existing.date,
       },
     })
+    if (existing.invoiceId) await recalcInvoiceTotals(tx, existing.invoiceId)
+    return updated
   })
 
-  // Low stock check after edit
-  const updatedStock = await prisma.productStock.findUnique({
-    where: { productId_branchId: { productId: existing.productId, branchId: existing.branchId } },
-  })
-  if (updatedStock && updatedStock.currentStock <= product.minStockAlert) {
-    const branch = await prisma.branch.findUnique({ where: { id: existing.branchId }, select: { name: true } })
-    sendLowStockNotification(product, branch?.name, updatedStock.currentStock, user.id).catch(console.error)
-  }
+  await maybeNotifyLowStock(product, existing.branchId, user.id)
+  notifyInventoryChanged({ branchId: existing.branchId, reason: 'stock_out_updated' })
 
   return prisma.stockOut.findUnique({
     where: { id: result.id },
-    include: {
-      product: { select: { id: true, name: true, sku: true, brand: true } },
-      branch: { select: { id: true, name: true } },
-      serialNumbers: true,
-      invoice: true,
-    },
+    include: { product: { select: { id: true, name: true, sku: true, brand: true } }, branch: { select: { id: true, name: true } }, serialNumbers: true, invoice: true },
   })
 }
 
 // ─── STOCK OUT: DELETE ────────────────────────────────────────────────────────
 
 export const deleteStockOut = async (id, user) => {
-  const existing = await prisma.stockOut.findUnique({
-    where: { id },
-    include: { serialNumbers: true },
-  })
+  const existing = await prisma.stockOut.findUnique({ where: { id }, include: { serialNumbers: true } })
   if (!existing) throw { statusCode: 404, message: 'Stock-out record not found.' }
-
   checkBranchAccess(user, existing.branchId)
+  const inv = await assertEditableStockOut(existing)
+  if (inv && inv._count.stockOuts <= 1) {
+    throw { statusCode: 400, message: 'This is the only line on its invoice. Delete the invoice instead.' }
+  }
 
   await prisma.$transaction(async (tx) => {
-    // Reverse serial numbers back to AVAILABLE
     if (existing.serialNumbers?.length) {
-      await tx.serialNumber.updateMany({
-        where: { stockOutId: id },
-        data: { status: 'AVAILABLE', stockOutId: null },
-      })
+      await tx.serialNumber.updateMany({ where: { stockOutId: id }, data: { status: 'AVAILABLE', stockOutId: null } })
     }
-
-    // Add stock back
-    await tx.productStock.update({
-      where: { productId_branchId: { productId: existing.productId, branchId: existing.branchId } },
-      data: { currentStock: { increment: existing.quantity } },
-    })
-
-    await tx.stockOut.delete({ where: { id } })
+    if (existing.productId) {
+      await incrementBranchStock(tx, { productId: existing.productId, branchId: existing.branchId, quantity: existing.quantity })
+    }
+    const res = await tx.stockOut.deleteMany({ where: { id } })
+    if (res.count !== 1) throw { statusCode: 409, message: 'Record was already deleted.' }
+    if (existing.invoiceId) await recalcInvoiceTotals(tx, existing.invoiceId)
   })
 
+  notifyInventoryChanged({ branchId: existing.branchId, reason: 'stock_out_deleted' })
   return { message: 'Stock-out record deleted successfully.' }
 }
-
-// ─── GET HISTORY ──────────────────────────────────────────────────────────────
 
 // ─── GET HISTORY ──────────────────────────────────────────────────────────────
 
@@ -449,8 +429,8 @@ export const getStockHistory = async (user, { type, page = 1, limit = 20, branch
   const dateFilter = {}
   if (startDate || endDate) {
     dateFilter.date = {}
-    if (startDate) dateFilter.date.gte = new Date(startDate)
-    if (endDate) dateFilter.date.lte = new Date(endDate)
+    if (startDate) dateFilter.date.gte = startOfDayFromInput(startDate)
+    if (endDate) dateFilter.date.lte = endOfDayFromInput(endDate)
   }
 
   const baseWhere = { ...branchFilter, ...(productId && { productId }), ...dateFilter }
@@ -461,7 +441,7 @@ export const getStockHistory = async (user, { type, page = 1, limit = 20, branch
       prisma.stockIn.findMany({
         where, skip, take: Number(limit),
         include: {
-          product: { select: { id: true, name: true, sku: true, brand: true } },
+          product: { select: { id: true, name: true, sku: true, brand: true, hasSerialNumbers: true } },
           branch: { select: { id: true, name: true } },
           dealer: { select: { id: true, name: true } },
           serialNumbers: { select: { id: true, serialNumber: true, status: true } },
@@ -486,7 +466,6 @@ export const getStockHistory = async (user, { type, page = 1, limit = 20, branch
             id: true,
             invoiceNumber: true,
             dealer: { select: { id: true, name: true, phone: true } },
-            // ✅ FIX — dealer sale ke serials yahan se aate hain, stockOutId se link nahi hote
             dealerSerials: { select: { id: true, serialNumber: true, productId: true } },
           },
         },
@@ -498,19 +477,16 @@ export const getStockHistory = async (user, { type, page = 1, limit = 20, branch
   ])
 
   const items = rawItems.map(so => {
-    // Default: normal sale ke serials (stockOutId se link)
     let serials = so.serialNumbers || []
-
-    // ✅ FIX — dealer sale hai aur normal path se serials nahi mile,
-    // to invoice.dealerSerials se isi product ke serials match karo
     if (so.invoice?.dealer && so.invoice.dealerSerials?.length && serials.length === 0) {
       serials = so.invoice.dealerSerials
         .filter(s => s.productId === so.productId)
         .map(s => ({ id: s.id, serialNumber: s.serialNumber, status: 'SOLD' }))
     }
-
+    const { purchasePrice, ...rest } = so
     return {
-      ...so,
+      ...rest,
+      ...((user.role === 'SUPER_ADMIN' || user.role === 'BRANCH_ADMIN') && { purchasePrice }),
       displayProductName: so.product?.name || so.productName || '-',
       dealer: so.invoice?.dealer || null,
       dealerName: so.invoice?.dealer?.name || null,
@@ -521,7 +497,6 @@ export const getStockHistory = async (user, { type, page = 1, limit = 20, branch
   return { items, pagination: { total, page: Number(page), limit: Number(limit), pages: Math.ceil(total / limit) } }
 }
 
-
 // ─── GET CURRENT STOCK ────────────────────────────────────────────────────────
 
 export const getCurrentStock = async (user, { branchId, categoryId, lowStock } = {}) => {
@@ -530,27 +505,29 @@ export const getCurrentStock = async (user, { branchId, categoryId, lowStock } =
   const stocks = await prisma.productStock.findMany({
     where: {
       ...branchFilter,
-      product: {
-        isActive: true,
-        ...(categoryId && { categoryId }),
-      },
+      product: { isActive: true, ...(categoryId && { categoryId }) },
     },
     include: {
-      product: {
-        include: { category: { select: { id: true, name: true, color: true } } },
-      },
+      product: { include: { category: { select: { id: true, name: true, color: true } } } },
       branch: { select: { id: true, name: true } },
     },
     orderBy: { product: { name: 'asc' } },
   })
 
-  const filtered = stocks.filter(s => s.product)
+  // Purchase (cost) price is admin-only.
+  const filtered = stocks.filter(s => s.product).map(s => {
+    if (canSeeCost(user)) return s
+    const { purchasePrice, ...product } = s.product
+    return { ...s, product }
+  })
   return lowStock === 'true'
     ? filtered.filter(s => s.currentStock <= s.product.minStockAlert)
     : filtered
 }
 
-// ─── GET PRODUCTS WITH STOCK > 0 (for invoice/dealer dropdowns) ──────────────
+// ─── GET PRODUCTS WITH STOCK > 0 (invoice product picker) ────────────────────
+// Only active products with available stock in the invoice's branch. Each row
+// carries the available quantity so the UI can cap quantities.
 
 export const getProductsWithStock = async (user, { branchId, categoryId, search } = {}) => {
   const branchFilter = user.role === 'SUPER_ADMIN'
@@ -560,12 +537,15 @@ export const getProductsWithStock = async (user, { branchId, categoryId, search 
   const stocks = await prisma.productStock.findMany({
     where: {
       ...branchFilter,
-      currentStock: { gt: 0 },          // ← sirf wahi products jinka stock > 0 hai
+      currentStock: { gt: 0 },
       product: {
         isActive: true,
         ...(categoryId && { categoryId }),
         ...(search && {
-          name: { contains: search, mode: 'insensitive' },
+          OR: [
+            { name: { contains: search, mode: 'insensitive' } },
+            { sku: { contains: search, mode: 'insensitive' } },
+          ],
         }),
       },
     },
@@ -574,38 +554,29 @@ export const getProductsWithStock = async (user, { branchId, categoryId, search 
       branchId: true,
       product: {
         select: {
-          id: true,
-          name: true,
-          sku: true,
-          brand: true,
-           purchasePrice: true, 
-          sellingPrice: true,
-          mrp: true,              
-          hasSerialNumbers: true,
-          minStockAlert: true,
+          id: true, name: true, sku: true, brand: true, description: true,
+          ...((user.role === 'SUPER_ADMIN' || user.role === 'BRANCH_ADMIN') && { purchasePrice: true }),
+          sellingPrice: true, mrp: true, hasSerialNumbers: true, minStockAlert: true,
           category: { select: { id: true, name: true, color: true } },
         },
       },
     },
     orderBy: { product: { name: 'asc' } },
+    take: 200,
   })
 
-  // Response format: product fields + currentStock merged
   return stocks
     .filter(s => s.product)
-    .map(s => ({
-      ...s.product,
-      currentStock: s.currentStock,
-      branchId: s.branchId,
-    }))
+    .map(s => ({ ...s.product, currentStock: s.currentStock, branchId: s.branchId }))
 }
 
 // ─── TRANSFER STOCK ───────────────────────────────────────────────────────────
 
 export const transferStock = async (data, user) => {
   const { fromBranchId, toBranchId, items, notes } = data
-
   if (user.role !== 'SUPER_ADMIN') throw { statusCode: 403, message: 'Only SUPER_ADMIN can transfer stock.' }
+  if (!fromBranchId || !toBranchId || fromBranchId === toBranchId) throw { statusCode: 400, message: 'Choose two different branches.' }
+  if (!Array.isArray(items) || !items.length) throw { statusCode: 400, message: 'Nothing to transfer.' }
 
   const transfer = await prisma.$transaction(async (tx) => {
     const transferRecord = await tx.stockTransfer.create({
@@ -613,88 +584,100 @@ export const transferStock = async (data, user) => {
     })
 
     for (const item of items) {
-      const fromStock = await tx.productStock.findUnique({
-        where: { productId_branchId: { productId: item.productId, branchId: fromBranchId } },
-      })
-      if (!fromStock || fromStock.currentStock < item.quantity) {
-        throw { statusCode: 400, message: `Insufficient stock for product ID: ${item.productId}` }
+      const quantity = parsePositiveInt(item.quantity)
+      const product = await tx.product.findUnique({ where: { id: item.productId }, select: { name: true, hasSerialNumbers: true } })
+      if (!product) throw { statusCode: 404, message: `Product not found: ${item.productId}` }
+
+      await decrementBranchStock(tx, { productId: item.productId, branchId: fromBranchId, quantity, label: product.name })
+      await incrementBranchStock(tx, { productId: item.productId, branchId: toBranchId, quantity })
+
+      // Serial records must move with the units, or the source branch keeps
+      // "available" serials it no longer has.
+      if (item.serialNumberIds?.length) {
+        if (item.serialNumberIds.length !== quantity) throw { statusCode: 400, message: `Select exactly ${quantity} serial(s) for ${product.name}.` }
+        const res = await tx.serialNumber.updateMany({
+          where: { id: { in: item.serialNumberIds }, productId: item.productId, branchId: fromBranchId, status: 'AVAILABLE' },
+          data: { branchId: toBranchId },
+        })
+        if (res.count !== quantity) throw { statusCode: 400, message: `Some serials of ${product.name} are not available in the source branch.` }
+      } else if (product.hasSerialNumbers) {
+        const [row, serialised] = await Promise.all([
+          tx.productStock.findUnique({ where: { productId_branchId: { productId: item.productId, branchId: fromBranchId } }, select: { currentStock: true } }),
+          tx.serialNumber.count({ where: { productId: item.productId, branchId: fromBranchId, status: 'AVAILABLE' } }),
+        ])
+        // After the decrement, the remaining stock must still cover the serialised units.
+        if ((row?.currentStock ?? 0) < serialised) throw { statusCode: 400, message: `Select the serial numbers to transfer for ${product.name}.` }
       }
 
-      await tx.productStock.update({
-        where: { productId_branchId: { productId: item.productId, branchId: fromBranchId } },
-        data: { currentStock: { decrement: item.quantity } },
-      })
-      await tx.productStock.upsert({
-        where: { productId_branchId: { productId: item.productId, branchId: toBranchId } },
-        update: { currentStock: { increment: item.quantity } },
-        create: { productId: item.productId, branchId: toBranchId, currentStock: item.quantity },
-      })
-      await tx.stockTransferItem.create({
-        data: { transferId: transferRecord.id, productId: item.productId, quantity: item.quantity },
-      })
+      await tx.stockTransferItem.create({ data: { transferId: transferRecord.id, productId: item.productId, quantity } })
     }
 
     return transferRecord
   })
 
+  notifyInventoryChanged({ branchId: fromBranchId, reason: 'transfer' })
+  notifyInventoryChanged({ branchId: toBranchId, reason: 'transfer' })
   return transfer
 }
 
 // ─── STOCK IN: REMOVE ONLY UNSOLD SERIALS (PARTIAL DELETE) ───────────────────
 
 export const removeUnsoldFromStockIn = async (id, user) => {
-  const existing = await prisma.stockIn.findUnique({
-    where: { id },
-    include: { serialNumbers: true },
-  })
+  const existing = await prisma.stockIn.findUnique({ where: { id }, include: { serialNumbers: true } })
   if (!existing) throw { statusCode: 404, message: 'Stock-in record not found.' }
-
   checkBranchAccess(user, existing.branchId)
+  // Dealer supply / sales-return records feed the dealer balance; shrinking them
+  // here would create phantom dealer stock.
+  if (existing.origin !== 'PURCHASE') {
+    throw { statusCode: 400, message: 'This record was created by a dealer transaction. Manage it from the dealer page.' }
+  }
 
-  const soldSerials = existing.serialNumbers.filter(s => s.status === 'SOLD')
   const availableSerials = existing.serialNumbers.filter(s => s.status === 'AVAILABLE')
-
-  if (availableSerials.length === 0) {
-    throw { statusCode: 400, message: 'No unsold serial numbers to remove.' }
-  }
-
-  // Check current stock has enough to reduce (safety)
-  const productStock = await prisma.productStock.findUnique({
-    where: { productId_branchId: { productId: existing.productId, branchId: existing.branchId } },
-  })
-  if (!productStock || productStock.currentStock < availableSerials.length) {
-    throw {
-      statusCode: 400,
-      message: `Cannot remove: current stock (${productStock?.currentStock || 0}) is less than unsold quantity (${availableSerials.length}).`,
-    }
-  }
+  if (availableSerials.length === 0) throw { statusCode: 400, message: 'No unsold serial numbers to remove.' }
 
   await prisma.$transaction(async (tx) => {
-    // Delete only the AVAILABLE serial numbers tied to this stockIn
-    await tx.serialNumber.deleteMany({
-      where: { stockInId: id, status: 'AVAILABLE' },
-    })
-
-    // Decrement stock by however many were removed
-    await tx.productStock.update({
-      where: { productId_branchId: { productId: existing.productId, branchId: existing.branchId } },
-      data: { currentStock: { decrement: availableSerials.length } },
-    })
-
-    // Shrink the stockIn record's quantity to match remaining (sold) count
-    await tx.stockIn.update({
-      where: { id },
-      data: { quantity: soldSerials.length },
-    })
+    const res = await tx.serialNumber.deleteMany({ where: { id: { in: availableSerials.map(s => s.id) }, status: 'AVAILABLE' } })
+    if (res.count !== availableSerials.length) throw { statusCode: 409, message: 'Some serials were sold meanwhile. Reload and try again.' }
+    await decrementBranchStock(tx, { productId: existing.productId, branchId: existing.branchId, quantity: availableSerials.length, label: 'this product' })
+    // Remaining quantity = everything that already left this record (sold, given to a dealer, …).
+    await tx.stockIn.update({ where: { id }, data: { quantity: { decrement: availableSerials.length } } })
   })
 
-  return prisma.stockIn.findUnique({
-    where: { id },
-    include: {
-      product: { select: { id: true, name: true, sku: true, brand: true } },
-      branch: { select: { id: true, name: true } },
-      dealer: { select: { id: true, name: true } },
-      serialNumbers: true,
-    },
+  notifyInventoryChanged({ branchId: existing.branchId, reason: 'stock_in_updated' })
+  return prisma.stockIn.findUnique({ where: { id }, include: stockInInclude })
+}
+
+// ─── PURCHASE PRICE HISTORY ───────────────────────────────────────────────────
+
+/** Set a new purchase price effective from a date. Never alters past transactions. */
+export const setPurchasePrice = async (data, user) => {
+  const { productId, purchasePrice, mrp, effectiveFrom, note, branchId } = data
+  const price = parsePrice(purchasePrice, 'Purchase price')
+  const product = await prisma.product.findUnique({ where: { id: productId }, select: { id: true } })
+  if (!product) throw { statusCode: 404, message: 'Product not found.' }
+  if (branchId) checkBranchAccess(user, branchId)
+  // Price history is per product (shared by all branches), so it follows the
+  // shared-product rule: a branch admin cannot change another branch's cost basis.
+  await assertProductWritable(prisma, productId, user)
+
+  const eff = effectiveFrom ? startOfDayFromInput(effectiveFrom) : new Date()
+  if (Number.isNaN(eff.getTime())) throw { statusCode: 400, message: 'Invalid effective date.' }
+
+  await prisma.$transaction(async (tx) => {
+    await recordPurchasePrice(tx, {
+      productId, branchId: branchId || null, purchasePrice: price,
+      mrp: mrp !== undefined && mrp !== '' && mrp !== null ? Number(mrp) : null,
+      effectiveFrom: eff, source: 'MANUAL_EDIT', note: note || null, userId: user.id,
+    })
   })
+  return getPriceHistory(productId)
+}
+
+export const getPriceHistory = async (productId) => {
+  const [product, history] = await Promise.all([
+    prisma.product.findUnique({ where: { id: productId }, select: { id: true, name: true, purchasePrice: true, mrp: true } }),
+    prisma.productPriceHistory.findMany({ where: { productId }, orderBy: [{ effectiveFrom: 'desc' }, { createdAt: 'desc' }], take: 100 }),
+  ])
+  if (!product) throw { statusCode: 404, message: 'Product not found.' }
+  return { product, history }
 }

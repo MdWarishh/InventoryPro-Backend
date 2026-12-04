@@ -1,9 +1,24 @@
 import prisma from '../../config/db.js'
-import { startOfMonth, endOfMonth, startOfDay, endOfDay, startOfYear, endOfYear } from 'date-fns'
+import { startOfMonth, endOfMonth, startOfDay, endOfDay } from 'date-fns'
+import { startOfDayFromInput, endOfDayFromInput } from '../../utils/stockLedger.js'
 
+// "To" dates are inclusive of the whole day (previously `lte <date>` = midnight,
+// which silently dropped every expense recorded on the last day of a range).
 const parseDateRange = (startDate, endDate) => ({
-  gte: startDate ? new Date(startDate) : undefined,
-  lte: endDate ? new Date(endDate) : undefined,
+  gte: startOfDayFromInput(startDate),
+  lte: endOfDayFromInput(endDate),
+})
+
+// Branch scope for reads. A non-super-admin always sees exactly their own branch;
+// one with no branch sees only branch-less records — never every branch.
+const branchScope = (user, requestedBranchId) =>
+  user.role === 'SUPER_ADMIN' ? (requestedBranchId || undefined) : (user.branchId ?? null)
+
+// Expense dates are stored as date-only values (UTC midnight), so month / year
+// bounds are computed in UTC to match regardless of the server timezone.
+const utcMonthRange = (y, m) => ({
+  gte: new Date(Date.UTC(y, m, 1)),
+  lte: new Date(Date.UTC(y, m + 1, 1) - 1),
 })
 
 const currentMonthRange = () => {
@@ -20,17 +35,18 @@ const currentMonthRange = () => {
 //   4. nothing supplied     → current month (so as soon as the 1st of a new
 //      month arrives, "current" stats/list naturally reset to that month's
 //      — empty — data instead of showing last month's numbers)
-const resolveDateFilter = ({ startDate, endDate, month, year }) => {
+const resolveDateFilter = ({ startDate, endDate, month, year, all }) => {
   if (startDate || endDate) return parseDateRange(startDate, endDate)
+  // History view: no date restriction at all (paginated).
+  if (all === 'true' || all === true) return undefined
 
-  if (month && year) {
-    const d = new Date(Number(year), Number(month) - 1, 1)
-    return { gte: startOfMonth(d), lte: endOfMonth(d) }
-  }
+  if (month && year) return utcMonthRange(Number(year), Number(month) - 1)
 
   if (year) {
-    const d = new Date(Number(year), 0, 1)
-    return { gte: startOfYear(d), lte: endOfYear(d) }
+    return {
+      gte: new Date(Date.UTC(Number(year), 0, 1)),
+      lte: new Date(Date.UTC(Number(year) + 1, 0, 1) - 1),
+    }
   }
 
   return currentMonthRange()
@@ -81,14 +97,23 @@ export const getExpenses = async (query, user) => {
     paymentMethod,
     page = 1,
     limit = 50,
+    all,
+    search,
     branchId, // SUPER_ADMIN selected branch
   } = query
 
+  const take = Math.min(Math.max(Number(limit) || 50, 1), 200)
+  const dateFilter = resolveDateFilter({ startDate, endDate, month, year, all })
   const where = {
-    branchId: user.role === 'SUPER_ADMIN'
-      ? (branchId || undefined)
-      : (user.branchId || undefined),
-    date: resolveDateFilter({ startDate, endDate, month, year }),
+    branchId: branchScope(user, branchId),
+    ...(dateFilter && { date: dateFilter }),
+    ...(search && {
+      OR: [
+        { title: { contains: search, mode: 'insensitive' } },
+        { notes: { contains: search, mode: 'insensitive' } },
+        { category: { contains: search, mode: 'insensitive' } },
+      ],
+    }),
     ...(category && { category }),
     ...(paymentMethod && { paymentMethod }),
   }
@@ -96,15 +121,18 @@ export const getExpenses = async (query, user) => {
   const [expenses, total] = await Promise.all([
     prisma.expense.findMany({
       where,
-      orderBy: { date: 'desc' },
-      skip: (Number(page) - 1) * Number(limit),
-      take: Number(limit),
-      include: { createdByUser: { select: { id: true, name: true } } },
+      orderBy: [{ date: 'desc' }, { createdAt: 'desc' }],
+      skip: (Number(page) - 1) * take,
+      take,
+      include: {
+        createdByUser: { select: { id: true, name: true } },
+        branch: { select: { id: true, name: true } },
+      },
     }),
     prisma.expense.count({ where }),
   ])
 
-  return { expenses, total, page: Number(page), limit: Number(limit) }
+  return { expenses, total, page: Number(page), limit: take, pages: Math.ceil(total / take) }
 }
 
 export const getExpenseById = async (id, user) => {
@@ -113,7 +141,7 @@ export const getExpenseById = async (id, user) => {
     include: { createdByUser: { select: { id: true, name: true } } },
   })
   if (!expense) throw { statusCode: 404, message: 'Expense not found.' }
-  if (user.role !== 'SUPER_ADMIN' && user.branchId && expense.branchId !== user.branchId) {
+  if (user.role !== 'SUPER_ADMIN' && expense.branchId !== (user.branchId ?? null)) {
     throw { statusCode: 403, message: 'Access denied.' }
   }
   return expense
@@ -124,19 +152,36 @@ export const updateExpense = async (id, data, user) => {
   if (!expense) throw { statusCode: 404, message: 'Expense not found.' }
   if (!canModifyExpense(user, expense, 'edit'))
     throw { statusCode: 403, message: 'Access denied.' }
+  if (user.role !== 'SUPER_ADMIN' && expense.branchId !== (user.branchId ?? null))
+    throw { statusCode: 403, message: 'Access denied.' }
   if (data.amount !== undefined && (isNaN(data.amount) || Number(data.amount) <= 0))
     throw { statusCode: 400, message: 'Amount must be a positive number.' }
 
-  return prisma.expense.update({
-    where: { id },
-    data: {
-      title: data.title ?? expense.title,
-      amount: data.amount !== undefined ? Number(data.amount) : expense.amount,
-      category: data.category ?? expense.category,
-      paymentMethod: data.paymentMethod ?? expense.paymentMethod,
-      notes: data.notes ?? expense.notes,
-      date: data.date ? new Date(data.date) : expense.date,
-    },
+  // `undefined` keeps the stored value; an explicit empty string clears an optional field.
+  const opt = (v, cur) => (v === undefined ? cur : (v === '' ? null : v))
+  return prisma.$transaction(async (tx) => {
+    const updated = await tx.expense.update({
+      where: { id },
+      data: {
+        title: opt(data.title, expense.title),
+        amount: data.amount !== undefined ? Number(data.amount) : expense.amount,
+        category: opt(data.category, expense.category),
+        paymentMethod: data.paymentMethod || expense.paymentMethod,
+        notes: opt(data.notes, expense.notes),
+        date: data.date ? new Date(data.date) : expense.date,
+      },
+    })
+    // Audit trail for edits, mirroring EXPENSE_DELETED.
+    await tx.activityLog.create({
+      data: {
+        userId: user.id,
+        branchId: expense.branchId,
+        action: 'EXPENSE_UPDATED',
+        module: 'EXPENSES',
+        details: JSON.parse(JSON.stringify({ id, before: expense, after: updated })),
+      },
+    })
+    return updated
   })
 }
 
@@ -145,7 +190,24 @@ export const deleteExpense = async (id, user) => {
   if (!expense) throw { statusCode: 404, message: 'Expense not found.' }
   if (!canModifyExpense(user, expense, 'delete'))
     throw { statusCode: 403, message: 'Access denied.' }
-  await prisma.expense.delete({ where: { id } })
+  // Branch isolation — a branch user can never delete another branch's expense
+  // via a direct API call, even with the delete permission.
+  if (user.role !== 'SUPER_ADMIN' && expense.branchId !== (user.branchId ?? null))
+    throw { statusCode: 403, message: 'Access denied.' }
+
+  await prisma.$transaction([
+    // Audit trail: full snapshot of what was deleted, by whom.
+    prisma.activityLog.create({
+      data: {
+        userId: user.id,
+        branchId: expense.branchId,
+        action: 'EXPENSE_DELETED',
+        module: 'EXPENSES',
+        details: JSON.parse(JSON.stringify(expense)),
+      },
+    }),
+    prisma.expense.delete({ where: { id } }),
+  ])
 }
 
 export const getExpenseStats = async (query, user) => {
@@ -157,13 +219,11 @@ export const getExpenseStats = async (query, user) => {
     branchId, // SUPER_ADMIN selected branch
   } = query
 
-  const dateFilter = resolveDateFilter({ startDate, endDate, month, year })
+  const dateFilter = resolveDateFilter({ startDate, endDate, month, year, all: query.all })
 
   const where = {
-    branchId: user.role === 'SUPER_ADMIN'
-      ? (branchId || undefined)
-      : (user.branchId || undefined),
-    date: dateFilter,
+    branchId: branchScope(user, branchId),
+    ...(dateFilter && { date: dateFilter }),
   }
 
   const expenses = await prisma.expense.findMany({

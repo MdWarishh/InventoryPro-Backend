@@ -58,6 +58,10 @@ const limiter = rateLimit({
 })
 app.use('/api', limiter)
 
+// API data must never be served from an HTTP cache — stale stock/dealer figures
+// after a sale were one cause of "Product In Hand not updating".
+app.use('/api', (req, res, next) => { res.set('Cache-Control', 'no-store'); next() })
+
 app.use(express.json({ limit: '10mb' }))
 app.use(express.urlencoded({ extended: true, limit: '10mb' }))
 

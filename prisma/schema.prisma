@@ -5,6 +5,7 @@ generator client {
 datasource db {
   provider = "postgresql"
   url      = env("DATABASE_URL")
+    directUrl = env("DIRECT_URL")
 }
 
 
@@ -238,6 +239,7 @@ model Product {
   stockOuts        StockOut[]
   transferItems    StockTransferItem[]
   dealerHistoricalStocks DealerHistoricalStock[]
+  priceHistory     ProductPriceHistory[]
 
   @@map("products")
 }
@@ -278,6 +280,8 @@ model SerialNumber {
 
 
   @@unique([serialNumber, productId])
+  @@index([stockInId])
+  @@index([dealerInvoiceId])
   @@map("serial_numbers")
 }
 
@@ -376,6 +380,8 @@ model StockIn {
   dealer              Dealer?        @relation(fields: [dealerId], references: [id])
   product              Product        @relation(fields: [productId], references: [id])
 
+  @@index([dealerId, productId])
+  @@index([productId, branchId, date])
   @@map("stock_ins")
 }
 
@@ -402,11 +408,19 @@ model StockOut {
   manualSerialNumbers String[] @default([])
   historicalConsumption Json?   
   manualConsumption Json?
+  // Display order of the line on its invoice (drag-and-drop ordering). Old rows default to 0
+  // and fall back to createdAt/id ordering.
+  lineOrder       Int            @default(0)
+  // Purchase (cost) price snapshot at the moment of sale. NULL for rows created before this
+  // column existed — those are never rewritten; reads fall back to price history.
+  purchasePrice   Float?
   branch          Branch         @relation(fields: [branchId], references: [id])
   createdByUser   User           @relation(fields: [createdBy], references: [id])
   invoice         Invoice?       @relation(fields: [invoiceId], references: [id])
   product         Product?       @relation(fields: [productId], references: [id])
 
+  @@index([invoiceId])
+  @@index([productId, branchId])
   @@map("stock_outs")
 }
 
@@ -426,6 +440,11 @@ model Invoice {
   notes           String?
   terms           String?
   date            DateTime   @default(now())
+  // Payment due date. NULL for invoices created before due dates existed.
+  dueDate         DateTime?
+  // Idempotency key sent by the client per submit — a retried/double-clicked submit returns
+  // the already-created invoice instead of deducting stock a second time.
+  clientRequestId String?    @unique
   createdBy       String
  createdAt       DateTime   @default(now())
   stockOuts       StockOut[]
@@ -784,4 +803,25 @@ model Label {
 
   @@unique([name, branchId])
   @@map("labels")
+}
+
+// Purchase-price versioning. A new row is written whenever the purchase price of a product
+// changes (stock-in at a new price or an explicit price edit). Historical transactions keep
+// their own stored prices; this table answers "what was the purchase price on date X?".
+model ProductPriceHistory {
+  id            String   @id @default(cuid())
+  productId     String
+  branchId      String?
+  purchasePrice Float
+  mrp           Float?
+  effectiveFrom DateTime
+  source        String   // STOCK_IN | MANUAL_EDIT | STOCK_IN_EDIT
+  stockInId     String?
+  note          String?
+  createdBy     String?
+  createdAt     DateTime @default(now())
+  product       Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@index([productId, effectiveFrom])
+  @@map("product_price_history")
 }

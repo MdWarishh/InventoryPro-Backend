@@ -41,12 +41,12 @@ export const update = async (req, res) => {
 
 export const remove = async (req, res) => {
   const result = await dealersService.deleteDealer(req.params.id)
-  sendSuccess(res, null, result.message)
+  sendSuccess(res, { deactivated: result.deactivated }, result.message)
 }
 // ─── STOCK IN ─────────────────────────────────────────────────────────────────
 
 export const createStockIn = async (req, res) => {
-  const stockIn = await dealersService.createDealerStockIn(req.params.id, req.body, req.user.id)
+  const stockIn = await dealersService.createDealerStockIn(req.params.id, req.body, req.user.id, req.user)
   sendSuccess(res, stockIn, 'Stock given to dealer successfully.', 201)
 }
 
@@ -106,7 +106,7 @@ export const getMainInvoices = async (req, res) => {
 }
 
 export const createSalesReturn = async (req, res) => {
-  const stockIn = await dealersService.createDealerSalesReturn(req.params.id, req.body, req.user.id)
+  const stockIn = await dealersService.createDealerSalesReturn(req.params.id, req.body, req.user.id, req.user)
   sendSuccess(res, stockIn, 'Sales return recorded successfully.', 201)
 }
 export const getOverviewStats = async (req, res) => {
@@ -146,7 +146,7 @@ export const updateStockIn = async (req, res) => {
 }
 
 export const deleteStockIn = async (req, res) => {
-  const result = await dealersService.deleteDealerStockIn(req.params.id, req.params.stockInId)
+  const result = await dealersService.deleteDealerStockIn(req.params.id, req.params.stockInId, req.user)
   sendSuccess(res, result, result.message)
 }
 

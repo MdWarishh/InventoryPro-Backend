@@ -2,9 +2,20 @@ import { Router } from 'express'
 import * as dealersController from './dealers.controller.js'
 import { authenticate } from '../../middlewares/auth.middleware.js'
 import { isAdminOrAbove } from '../../middlewares/role.middleware.js'
+import { assertDealerAccess } from './dealers.service.js'
 
 const router = Router()
 router.use(authenticate)
+
+// Branch isolation: every /:id route is checked against the dealer's branch.
+router.param('id', async (req, res, next, id) => {
+  try {
+    await assertDealerAccess(id, req.user)
+    next()
+  } catch (err) {
+    next(err)
+  }
+})
 
 // ─── OVERVIEW STATS ── (':id' se PEHLE hona chahiye) ──
 router.get('/overview-stats', dealersController.getOverviewStats)
