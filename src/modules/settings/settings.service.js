@@ -1,9 +1,15 @@
 import prisma from '../../config/db.js'
 import cloudinary from '../../config/cloudinary.js'
 
+const assertBranchExists = async (branchId) => {
+  const branch = await prisma.branch.findUnique({ where: { id: branchId }, select: { id: true } })
+  if (!branch) throw { statusCode: 404, message: 'Branch not found.' }
+}
+
 export const getSettings = async (branchId, user) => {
   const effectiveBranchId = user.role === 'SUPER_ADMIN' ? branchId : user.branchId
   if (!effectiveBranchId) throw { statusCode: 400, message: 'Branch ID required.' }
+  if (user.role === 'SUPER_ADMIN') await assertBranchExists(effectiveBranchId)
 
   let settings = await prisma.settings.findUnique({ where: { branchId: effectiveBranchId } })
   if (!settings) {
@@ -15,9 +21,10 @@ export const getSettings = async (branchId, user) => {
 export const updateSettings = async (branchId, data, user) => {
   const effectiveBranchId = user.role === 'SUPER_ADMIN' ? branchId : user.branchId
   if (!effectiveBranchId) throw { statusCode: 400, message: 'Branch ID required.' }
-  if (user.role === 'BRANCH_ADMIN' && user.branchId !== effectiveBranchId) {
+  if (user.role !== 'SUPER_ADMIN' && user.branchId !== effectiveBranchId) {
     throw { statusCode: 403, message: 'Access denied.' }
   }
+  if (user.role === 'SUPER_ADMIN') await assertBranchExists(effectiveBranchId)
 
   const {
     // Company
@@ -105,6 +112,7 @@ const uploadImage = async (branchId, filePath, field, user) => {
     user.role === 'SUPER_ADMIN' ? branchId || user.branchId : user.branchId
 
   if (!effectiveBranchId) throw { statusCode: 400, message: 'Branch ID required.' }
+  if (user.role === 'SUPER_ADMIN') await assertBranchExists(effectiveBranchId)
 
   const settings = await prisma.settings.findUnique({ where: { branchId: effectiveBranchId } })
 

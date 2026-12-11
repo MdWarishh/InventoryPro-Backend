@@ -893,6 +893,82 @@ export const getDealersOverviewStats = async (branchId) => {
 
 // ─── DEALER HISTORICAL STOCK (Add Past Stock) — ab SIRF type: IN allowed ─────
 
+const normaliseSerialList = (list) => {
+  const out = (list || []).map(s => String(s).trim().toUpperCase()).filter(Boolean)
+  const dup = out.find((s, i) => out.indexOf(s) !== i)
+  if (dup) throw { statusCode: 400, message: `Serial number "${dup}" is entered more than once.` }
+  return out
+}
+
+/**
+ * Link past-stock serials of a real product to a historical record.
+ * A serial that already exists and is still AVAILABLE in a branch is the same
+ * physical unit: it moves to the dealer and leaves branch stock (otherwise it
+ * keeps showing as available on "All Products" even after the dealer bills it).
+ * A serial that is sold / with a dealer / damaged is rejected instead of being
+ * silently skipped. Unknown serials are created as before.
+ */
+async function attachHistoricalSerials(tx, { serials, productId, branchId, historicalStockId }) {
+  if (!serials.length || !productId) return
+  const existing = await tx.serialNumber.findMany({
+    where: { productId, OR: serials.map(sn => ({ serialNumber: { equals: sn, mode: 'insensitive' } })) },
+    select: { id: true, serialNumber: true, status: true, branchId: true, historicalStockId: true },
+  })
+  const byNo = new Map(existing.map(s => [s.serialNumber.trim().toUpperCase(), s]))
+
+  const toCreate = []
+  for (const sn of serials) {
+    const row = byNo.get(sn)
+    if (!row) { toCreate.push(sn); continue }
+    if (row.status === 'DEALER_HISTORICAL' && row.historicalStockId === historicalStockId) continue // already linked here
+    if (row.status !== 'AVAILABLE') {
+      const why = { SOLD: 'already sold', TRANSFERRED: 'already given to a dealer', DEALER_HISTORICAL: 'already in a dealer\'s past stock', DAMAGED: 'marked damaged' }[row.status] || row.status
+      throw { statusCode: 400, message: `Serial ${sn} is ${why}.` }
+    }
+    const res = await tx.serialNumber.updateMany({
+      where: { id: row.id, status: 'AVAILABLE' },
+      data: { status: 'DEALER_HISTORICAL', historicalStockId, dealerBillingStatus: 'UNBILLED' },
+    })
+    if (res.count !== 1) throw { statusCode: 409, message: `Serial ${sn} changed meanwhile. Reload and try again.` }
+    await decrementBranchStock(tx, { productId, branchId: row.branchId, quantity: 1, label: sn })
+  }
+
+  if (toCreate.length && branchId) {
+    await tx.serialNumber.createMany({
+      data: toCreate.map(sn => ({
+        serialNumber: sn, productId, branchId,
+        status: 'DEALER_HISTORICAL', historicalStockId, dealerBillingStatus: 'UNBILLED',
+      })),
+    })
+  }
+}
+
+/**
+ * Inverse of attachHistoricalSerials for serials leaving a historical record
+ * (record deleted / serial removed). Units that came from branch stock go back
+ * to the branch; serial rows that only existed for the past-stock entry are deleted.
+ */
+async function detachHistoricalSerials(tx, { historicalStockId, histCreatedAt, serialNumbers = null }) {
+  const rows = await tx.serialNumber.findMany({
+    where: {
+      historicalStockId, status: 'DEALER_HISTORICAL',
+      ...(serialNumbers && { serialNumber: { in: serialNumbers } }),
+    },
+    select: { id: true, productId: true, branchId: true, stockInId: true, createdAt: true },
+  })
+  const fromBranch = rows.filter(r => r.stockInId || r.createdAt < histCreatedAt)
+  const pastOnly = rows.filter(r => !fromBranch.includes(r))
+
+  if (fromBranch.length) {
+    await tx.serialNumber.updateMany({
+      where: { id: { in: fromBranch.map(r => r.id) }, status: 'DEALER_HISTORICAL' },
+      data: { status: 'AVAILABLE', historicalStockId: null, dealerBillingStatus: null },
+    })
+    for (const r of fromBranch) await incrementBranchStock(tx, { productId: r.productId, branchId: r.branchId, quantity: 1 })
+  }
+  if (pastOnly.length) await tx.serialNumber.deleteMany({ where: { id: { in: pastOnly.map(r => r.id) } } })
+}
+
 export const addDealerHistoricalStock = async (dealerId, data) => {
   const {
     productId, productName, serialNumbers, type, quantity,
@@ -918,14 +994,16 @@ export const addDealerHistoricalStock = async (dealerId, data) => {
     select: { id: true },
   })
   const branchId = dealer.branchId || branch?.id
+  const cleanSerials = normaliseSerialList(serialNumbers)
 
   const record = await prisma.$transaction(async (tx) => {
+    if (cleanSerials.length && productId) await lockKey(tx, `dealer:${dealerId}`)
     const hist = await tx.dealerHistoricalStock.create({
       data: {
         dealerId,
         productId: productId || null,
         productName,
-        serialNumbers: serialNumbers || [],
+        serialNumbers: cleanSerials,
         type: 'IN',
         quantity: Number(quantity),
         purchasePrice: Number(purchasePrice) || 0,
@@ -938,21 +1016,13 @@ export const addDealerHistoricalStock = async (dealerId, data) => {
       },
     })
 
-    if (serialNumbers?.length && productId && branchId) {
-      await tx.serialNumber.createMany({
-        data: serialNumbers.map(sn => ({
-          serialNumber: sn.trim().toUpperCase(),
-          productId, branchId,
-          status: 'DEALER_HISTORICAL',
-          historicalStockId: hist.id,
-          dealerBillingStatus: 'UNBILLED',
-        })),
-        skipDuplicates: true,
-      })
+    if (cleanSerials.length && productId) {
+      await attachHistoricalSerials(tx, { serials: cleanSerials, productId, branchId, historicalStockId: hist.id })
     }
 
     return hist
   })
+  notifyInventoryChanged({ branchId, dealerId, reason: 'dealer_history_added' })
 
   return prisma.dealerHistoricalStock.findUnique({
     where: { id: record.id },
@@ -996,7 +1066,8 @@ export const deleteDealerHistoricalStock = async (dealerId, recordId) => {
   }
 
   await prisma.$transaction(async (tx) => {
-    await tx.serialNumber.deleteMany({ where: { historicalStockId: recordId, status: 'DEALER_HISTORICAL' } })
+    await lockKey(tx, `dealer:${dealerId}`)
+    await detachHistoricalSerials(tx, { historicalStockId: recordId, histCreatedAt: record.createdAt })
     await tx.dealerHistoricalStock.delete({ where: { id: recordId } })
   })
   notifyInventoryChanged({ branchId: (await prisma.dealer.findUnique({ where: { id: dealerId }, select: { branchId: true } }))?.branchId, dealerId, reason: 'dealer_history_deleted' })
@@ -1524,10 +1595,11 @@ export const updateDealerHistoricalStock = async (dealerId, recordId, data) => {
   if (!existing) throw { statusCode: 404, message: 'Historical stock record not found.' }
 
   const hasSerials = (existing.serialNumbers?.length || 0) > 0
-  const usedSet = new Set(existing.usedSerialNumbers || [])
+  const up = (sn) => String(sn).trim().toUpperCase()
+  const usedSet = new Set((existing.usedSerialNumbers || []).map(up))
 
   if (hasSerials) {
-    const newSerials = (serialNumbers || []).map(s => s.trim().toUpperCase())
+    const newSerials = normaliseSerialList(serialNumbers)
 
     // ✅ Already-used (invoice se consume ho chuke) serials remove nahi ho sakte
     const missingUsed = [...usedSet].filter(sn => !newSerials.includes(sn))
@@ -1535,33 +1607,30 @@ export const updateDealerHistoricalStock = async (dealerId, recordId, data) => {
       throw { statusCode: 400, message: `Already billed/used serial number(s) cannot be removed: ${missingUsed.join(', ')}` }
     }
 
-    const oldSerials = existing.serialNumbers || []
+    const oldSerials = (existing.serialNumbers || []).map(up)
     const toRemove = oldSerials.filter(sn => !newSerials.includes(sn) && !usedSet.has(sn))
     const toAdd = newSerials.filter(sn => !oldSerials.includes(sn))
 
     await prisma.$transaction(async (tx) => {
+      if (existing.productId) await lockKey(tx, `dealer:${dealerId}`)
       if (toRemove.length) {
-        await tx.serialNumber.deleteMany({
-          where: { historicalStockId: recordId, serialNumber: { in: toRemove } },
-        })
+        await detachHistoricalSerials(tx, { historicalStockId: recordId, histCreatedAt: existing.createdAt, serialNumbers: toRemove })
       }
       if (toAdd.length && existing.productId) {
-        const branchId = existing.serialNumberRecords[0]?.branchId
-        if (branchId) {
-          await tx.serialNumber.createMany({
-            data: toAdd.map(sn => ({
-              serialNumber: sn, productId: existing.productId, branchId,
-              status: 'DEALER_HISTORICAL', historicalStockId: recordId, dealerBillingStatus: 'UNBILLED',
-            })),
-            skipDuplicates: true,
-          })
+        let branchId = existing.serialNumberRecords[0]?.branchId
+        if (!branchId) {
+          const dealer = await tx.dealer.findUnique({ where: { id: dealerId }, select: { branchId: true } })
+          const carrying = await tx.branch.findFirst({ where: { productStocks: { some: { productId: existing.productId } } }, select: { id: true } })
+          branchId = dealer?.branchId || carrying?.id
         }
+        await attachHistoricalSerials(tx, { serials: toAdd, productId: existing.productId, branchId, historicalStockId: recordId })
       }
       await tx.dealerHistoricalStock.update({
         where: { id: recordId },
         data: {
           productName: productName ?? existing.productName,
           serialNumbers: newSerials,
+          usedSerialNumbers: [...usedSet],
           quantity: newSerials.length,
           purchasePrice: purchasePrice != null ? Number(purchasePrice) : existing.purchasePrice,
           dealerPurchasePrice: dealerPurchasePrice != null ? Number(dealerPurchasePrice) : existing.dealerPurchasePrice,

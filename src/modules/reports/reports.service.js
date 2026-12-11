@@ -82,9 +82,14 @@ prisma.stockOut.findMany({ where: { ...invoiceFilter, date: { gte: startOfMonth 
       },
       _sum: { amount: true },
     }),
-    prisma.productStock.findMany({ where: filter, select: { productId: true, branchId: true, currentStock: true } }),
+    prisma.productStock.findMany({
+      where: { ...filter, currentStock: { gt: 0 } },
+      select: { productId: true, branchId: true, currentStock: true, product: { select: { mrp: true, purchasePrice: true } } },
+    }),
+    // MRP comes from purchase stock-ins of ANY branch (stock moved by a branch
+    // transfer has no stock-in in the receiving branch); same-branch MRP wins below.
     prisma.stockIn.findMany({
-      where: { ...filter, origin: 'PURCHASE' },
+      where: { origin: 'PURCHASE', mrp: { gt: 0 } },
       select: { productId: true, branchId: true, mrp: true, date: true },
       orderBy: { date: 'desc' },
     }),
@@ -113,16 +118,25 @@ const totalRevenue = allInvoices.reduce((sum, inv) => sum + inv.totalAmount, 0)
   const totalProfit = totalRevenue - totalExpense
   const monthProfit  = monthSalesAmount - monthExpense
 
+  // Both stock values are computed from the live branch stock (currentStock), so
+  // they go down automatically when stock goes out and up when stock comes in.
+  // MRP: latest purchase stock-in MRP of that branch → of any branch → product MRP.
   const mrpMap = new Map()
+  const mrpAnyBranch = new Map()
   for (const si of mrpStockIns) {
     const key = `${si.productId}::${si.branchId}`
-    if (!mrpMap.has(key)) mrpMap.set(key, si.mrp || 0)
+    if (!mrpMap.has(key)) mrpMap.set(key, si.mrp)
+    if (!mrpAnyBranch.has(si.productId)) mrpAnyBranch.set(si.productId, si.mrp)
   }
-  const totalStockValueMrp = productStocksForMrp.reduce((sum, ps) => {
-    const key = `${ps.productId}::${ps.branchId}`
-    const mrp = mrpMap.get(key) || 0
-    return sum + mrp * ps.currentStock
-  }, 0)
+  let totalStockValueMrp = 0
+  let totalStockValuePurchase = 0
+  for (const ps of productStocksForMrp) {
+    const mrp = mrpMap.get(`${ps.productId}::${ps.branchId}`) || mrpAnyBranch.get(ps.productId) || ps.product?.mrp || 0
+    totalStockValueMrp += mrp * ps.currentStock
+    // Company purchase price currently in effect (kept up to date by price history).
+    totalStockValuePurchase += (ps.product?.purchasePrice || 0) * ps.currentStock
+  }
+  const canSeeCost = user.role === 'SUPER_ADMIN' || user.role === 'BRANCH_ADMIN'
 
   const todaySalesInvoiceIds = new Set(todaySales.map(s => s.invoiceId))
 const monthSalesInvoiceIds = new Set(monthSales.map(s => s.invoiceId))
@@ -142,6 +156,8 @@ monthSales: { amount: monthSalesAmount, count: monthSalesInvoiceIds.size },
     monthExpense,
     monthProfit,
     totalStockValueMrp,
+    // Cost values are admin-only (same rule as purchase prices everywhere else).
+    ...(canSeeCost && { totalStockValuePurchase }),
   }
 }
 

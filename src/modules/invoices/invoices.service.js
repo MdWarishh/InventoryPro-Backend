@@ -616,6 +616,17 @@ export const updateInvoice = async (id, data, user) => {
   const labelId  = data.labelId !== undefined ? (data.labelId || null) : (existing.labelId || null)
 
   await validateLabel(labelId, branchId)
+  // A normal invoice sells from branch stock, a dealer invoice from the dealer's
+  // stock. Converting one into the other on edit would put the units back into
+  // branch stock (or take them out twice), so it is not allowed.
+  if (!!existing.dealerId !== !!dealerId) {
+    throw {
+      statusCode: 400,
+      message: existing.dealerId
+        ? 'A dealer invoice cannot be changed into a normal invoice. Delete it and create a new one.'
+        : 'A normal invoice cannot be changed into a dealer invoice. Delete it and create a new one.',
+    }
+  }
   if (dealerId) {
     const dealer = await prisma.dealer.findUnique({ where: { id: dealerId } })
     if (!dealer) throw { statusCode: 404, message: 'Dealer not found.' }

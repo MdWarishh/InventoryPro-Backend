@@ -22,6 +22,7 @@ const reports = await import('../src/modules/reports/reports.service.js')
 const expenses = await import('../src/modules/expenses/expenses.service.js')
 const products = await import('../src/modules/products/products.service.js')
 const { hasPermission } = await import('../src/middlewares/role.middleware.js')
+const settingsSvc = await import('../src/modules/settings/settings.service.js')
 
 const ctx = {}
 const qty = async (productId, branchId) =>
@@ -599,6 +600,111 @@ test('serials: mark damaged deducts stock exactly once under double-click and co
   ])
   assert.equal(race.filter(r => r.status === 'fulfilled').length, 1)
   assert.equal(await qty(p.id, ctx.branchA.id), 0)
+})
+
+// ── Dealer past stock: a serial already in branch stock leaves the branch ────
+test('dealer past stock: AVAILABLE branch serial moves to dealer and back; sold serial rejected', async () => {
+  const p = await products.createProduct({ name: 'PastSerial', sku: sku(), hasSerialNumbers: true }, ctx.adminA)
+  await stock.stockIn({ productId: p.id, branchId: ctx.branchA.id, quantity: 3, purchasePrice: 100, serialNumbers: ['PS-1', 'PS-2', 'PS-3'] }, ctx.adminA)
+  assert.equal(await qty(p.id, ctx.branchA.id), 3)
+  const d = (await prisma.dealer.create({ data: { name: 'Past Dealer', branchId: ctx.branchA.id } })).id
+
+  // PS-1 is physically with the dealer → recorded as past stock (lower-case input on purpose)
+  const hist = await dealers.addDealerHistoricalStock(d, { type: 'IN', productId: p.id, productName: p.name, serialNumbers: ['ps-1'], quantity: 1 })
+  assert.equal(await qty(p.id, ctx.branchA.id), 2, 'branch stock no longer shows the unit')
+  const s1 = await prisma.serialNumber.findFirst({ where: { serialNumber: 'PS-1', productId: p.id } })
+  assert.equal(s1.status, 'DEALER_HISTORICAL')
+  assert.equal(s1.historicalStockId, hist.id)
+  assert.equal(await prisma.serialNumber.count({ where: { serialNumber: 'PS-1', productId: p.id } }), 1, 'no duplicate serial row')
+
+  // dealer bills it → branch stock unchanged, serial sold
+  const inv = await invoices.createInvoice({ branchId: ctx.branchA.id, customerName: 'Cust', dealerId: d,
+    items: [{ productId: p.id, quantity: 1, sellingPrice: 150, serialNumberIds: [s1.id] }] }, ctx.adminA)
+  assert.equal(await qty(p.id, ctx.branchA.id), 2)
+  assert.equal((await prisma.serialNumber.findUnique({ where: { id: s1.id } })).status, 'SOLD')
+
+  // a sold serial cannot be added as past stock again
+  await expectReject(dealers.addDealerHistoricalStock(d, { type: 'IN', productId: p.id, productName: p.name, serialNumbers: ['PS-1'], quantity: 1 }), /already sold/)
+  // a serial given via "Give Stock" cannot be double-counted as past stock
+  const s2 = await prisma.serialNumber.findFirst({ where: { serialNumber: 'PS-2', productId: p.id } })
+  await dealers.createDealerStockIn(d, { productId: p.id, branchId: ctx.branchA.id, quantity: 1, costPrice: 100, serialNumberIds: [s2.id] }, ctx.adminA.id)
+  assert.equal(await qty(p.id, ctx.branchA.id), 1)
+  await expectReject(dealers.addDealerHistoricalStock(d, { type: 'IN', productId: p.id, productName: p.name, serialNumbers: ['PS-2'], quantity: 1 }), /already given to a dealer/)
+  assert.equal(await qty(p.id, ctx.branchA.id), 1, 'rejected request changed nothing')
+
+  // a record holding a branch serial (PS-3) + a brand-new serial (PS-9): delete restores PS-3, removes PS-9
+  const hist2 = await dealers.addDealerHistoricalStock(d, { type: 'IN', productId: p.id, productName: p.name, serialNumbers: ['PS-3', 'PS-9'], quantity: 2 })
+  assert.equal(await qty(p.id, ctx.branchA.id), 0)
+  // edit: drop PS-3 → back to branch
+  await dealers.updateDealerHistoricalStock(d, hist2.id, { serialNumbers: ['PS-9'] })
+  assert.equal(await qty(p.id, ctx.branchA.id), 1)
+  assert.equal((await prisma.serialNumber.findFirst({ where: { serialNumber: 'PS-3', productId: p.id } })).status, 'AVAILABLE')
+  // edit: add PS-3 again → leaves branch again
+  await dealers.updateDealerHistoricalStock(d, hist2.id, { serialNumbers: ['PS-9', 'PS-3'] })
+  assert.equal(await qty(p.id, ctx.branchA.id), 0)
+  await dealers.deleteDealerHistoricalStock(d, hist2.id)
+  assert.equal(await qty(p.id, ctx.branchA.id), 1, 'deleting the record returns the branch unit')
+  assert.equal((await prisma.serialNumber.findFirst({ where: { serialNumber: 'PS-3', productId: p.id } })).status, 'AVAILABLE')
+  assert.equal(await prisma.serialNumber.count({ where: { serialNumber: 'PS-9', productId: p.id } }), 0, 'past-stock-only serial removed')
+
+  await invoices.deleteInvoice(inv.id, ctx.adminA)
+})
+
+test('invoice edit cannot switch between normal and dealer invoice', async () => {
+  const p = await products.createProduct({ name: 'SwitchItem', sku: sku(), hasSerialNumbers: false }, ctx.adminA)
+  await stock.stockIn({ productId: p.id, branchId: ctx.branchA.id, quantity: 5, purchasePrice: 10 }, ctx.adminA)
+  const dealer = await prisma.dealer.create({ data: { name: 'Switch Dealer', branchId: ctx.branchA.id } })
+  await dealers.createDealerStockIn(dealer.id, { productId: p.id, branchId: ctx.branchA.id, quantity: 2, costPrice: 10 }, ctx.adminA.id)
+  const inv = await invoices.createInvoice({ branchId: ctx.branchA.id, customerName: 'C', items: [{ productId: p.id, quantity: 1, sellingPrice: 20 }] }, ctx.adminA)
+  assert.equal(await qty(p.id, ctx.branchA.id), 2)
+  await expectReject(invoices.updateInvoice(inv.id, { customerName: 'C', dealerId: dealer.id, items: [{ productId: p.id, quantity: 1, sellingPrice: 20 }] }, ctx.adminA), /cannot be changed into a dealer invoice/)
+  assert.equal(await qty(p.id, ctx.branchA.id), 2, 'branch stock not inflated')
+})
+
+test('dashboard: stock value on MRP and on purchase price follow live stock', async () => {
+  const b = await prisma.branch.create({ data: { name: 'Value Branch', code: 'V' } })
+  const admin = await prisma.user.create({ data: { name: 'adminV', email: 'adminV@t.local', password: 'x', role: 'BRANCH_ADMIN', branchId: b.id }, include: { permissions: true } })
+  const staff = await prisma.user.create({ data: { name: 'staffV', email: 'staffV@t.local', password: 'x', role: 'STAFF', branchId: b.id }, include: { permissions: true } })
+  const p = await products.createProduct({ name: 'ValItem', sku: sku(), hasSerialNumbers: false }, admin)
+  await stock.stockIn({ productId: p.id, branchId: b.id, quantity: 4, purchasePrice: 100, mrp: 250 }, admin)
+  let d = await reports.getDashboardStats(admin, b.id)
+  assert.equal(d.totalStockValueMrp, 1000)
+  assert.equal(d.totalStockValuePurchase, 400)
+  await invoices.createInvoice({ branchId: b.id, customerName: 'C', items: [{ productId: p.id, quantity: 1, sellingPrice: 200 }] }, admin)
+  d = await reports.getDashboardStats(admin, b.id)
+  assert.equal(d.totalStockValueMrp, 750, 'sold stock leaves MRP value')
+  assert.equal(d.totalStockValuePurchase, 300, 'sold stock leaves purchase value')
+  const dealerV = await prisma.dealer.create({ data: { name: 'Dealer V', branchId: b.id } })
+  await dealers.createDealerStockIn(dealerV.id, { productId: p.id, branchId: b.id, quantity: 1, costPrice: 100 }, admin.id)
+  d = await reports.getDashboardStats(admin, b.id)
+  assert.equal(d.totalStockValuePurchase, 200, 'stock given to a dealer leaves branch value')
+  await stock.stockIn({ productId: p.id, branchId: b.id, quantity: 2, purchasePrice: 120, mrp: 300 }, admin)
+  d = await reports.getDashboardStats(admin, b.id)
+  assert.equal(d.totalStockValuePurchase, 4 * 120, 'valued at the purchase price now in effect')
+  assert.equal(d.totalStockValueMrp, 4 * 300)
+  const ds = await reports.getDashboardStats(staff, b.id)
+  assert.equal(ds.totalStockValuePurchase, undefined, 'staff never see cost value')
+})
+
+test('settings: each branch saves its own invoice settings; staff need Settings edit permission', async () => {
+  const run = (mw, user) => { let r; mw({ user }, { status: (s) => { r = s; return { json: () => {} } } }, () => { r = 'next' }); return r }
+  assert.equal(run(hasPermission('SETTINGS', 'edit'), ctx.staffA), 403)
+  const staffEdit = await prisma.user.create({ data: { name: 'staffEdit', email: 'staffEdit@t.local', password: 'x', role: 'STAFF', branchId: ctx.branchB.id,
+    permissions: { create: [{ module: 'SETTINGS', canView: true, canEdit: true }] } }, include: { permissions: true } })
+  assert.equal(run(hasPermission('SETTINGS', 'edit'), staffEdit), 'next')
+
+  await settingsSvc.updateSettings(ctx.branchA.id, { companyName: 'Delhi Co' }, ctx.adminA)
+  await settingsSvc.updateSettings(null, { companyName: 'Lucknow Co' }, staffEdit) // own branch implied
+  assert.equal((await settingsSvc.getSettings(null, ctx.adminA)).companyName, 'Delhi Co')
+  assert.equal((await settingsSvc.getSettings(null, staffEdit)).companyName, 'Lucknow Co')
+  // a branch user can only ever write their own branch, whatever id is sent
+  await settingsSvc.updateSettings(ctx.branchA.id, { companyName: 'Lucknow Co 2' }, ctx.adminB)
+  assert.equal((await settingsSvc.getSettings(ctx.branchA.id, ctx.superAdmin)).companyName, 'Delhi Co')
+  assert.equal((await settingsSvc.getSettings(ctx.branchB.id, ctx.superAdmin)).companyName, 'Lucknow Co 2')
+  // super admin edits any branch by id
+  await settingsSvc.updateSettings(ctx.branchB.id, { invoiceTerms: 'LKO terms' }, ctx.superAdmin)
+  assert.equal((await settingsSvc.getSettings(ctx.branchB.id, ctx.superAdmin)).invoiceTerms, 'LKO terms')
+  assert.equal((await settingsSvc.getSettings(ctx.branchA.id, ctx.superAdmin)).companyName, 'Delhi Co')
 })
 
 // ── Final invariant — no negative stock anywhere ─────────────────────────────
