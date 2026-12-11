@@ -707,6 +707,114 @@ test('settings: each branch saves its own invoice settings; staff need Settings 
   assert.equal((await settingsSvc.getSettings(ctx.branchA.id, ctx.superAdmin)).companyName, 'Delhi Co')
 })
 
+test('costly serial product: give stock → dealer invoice → every count agrees', async () => {
+  const b = await prisma.branch.create({ data: { name: 'Costly Branch', code: 'CB' } })
+  const admin = await prisma.user.create({ data: { name: 'adminCB', email: 'adminCB@t.local', password: 'x', role: 'BRANCH_ADMIN', branchId: b.id }, include: { permissions: true } })
+  const p = await products.createProduct({ name: 'TCS Premium', sku: sku(), hasSerialNumbers: true }, admin)
+  const si = await stock.stockIn({ productId: p.id, branchId: b.id, quantity: 2, purchasePrice: 120000, mrp: 150000, serialNumbers: ['TCS-1', 'TCS-2'] }, admin)
+  const d = (await prisma.dealer.create({ data: { name: 'Costly Dealer', branchId: b.id } })).id
+  const s1 = await prisma.serialNumber.findFirst({ where: { serialNumber: 'TCS-1', productId: p.id } })
+
+  await dealers.createDealerStockIn(d, { productId: p.id, branchId: b.id, quantity: 1, costPrice: 120000, serialNumberIds: [s1.id] }, admin.id)
+  assert.equal(await qty(p.id, b.id), 1, 'All Products shows 1 after Give Stock')
+  let dash = await reports.getDashboardStats(admin, b.id)
+  assert.equal(dash.totalStockValuePurchase, 120000)
+  assert.equal(dash.totalStockValueMrp, 150000)
+  const inHand = async () => (await dealers.getDealerAssignedProducts(d)).products.find(x => x.productId === p.id)?.quantity ?? 0
+  assert.equal(await inHand(), 1)
+
+  // billing a serial unit by quantity only would leave the serial "unbilled" → refused
+  await expectReject(invoices.createInvoice({ branchId: b.id, customerName: 'Patient', dealerId: d,
+    items: [{ productId: p.id, quantity: 1, sellingPrice: 140000 }] }, admin), /Select serial numbers/)
+
+  const inv = await invoices.createInvoice({ branchId: b.id, customerName: 'Patient', dealerId: d,
+    items: [{ productId: p.id, quantity: 1, sellingPrice: 140000, serialNumberIds: [s1.id] }] }, admin)
+  assert.equal(await qty(p.id, b.id), 1, 'branch stock not deducted twice')
+  assert.equal(await inHand(), 0, 'dealer no longer holds it')
+  const sum = await dealers.getDealerStockSummary(d)
+  assert.equal(sum.summary.find(x => x.product?.id === p.id).currentStock, 0)
+  assert.equal((await dealers.getDealersOverviewStats(b.id)).productsInHand, 0)
+  const s1After = await prisma.serialNumber.findUnique({ where: { id: s1.id } })
+  assert.equal(s1After.status, 'SOLD'); assert.equal(s1After.dealerInvoiceId, inv.id)
+  dash = await reports.getDashboardStats(admin, b.id)
+  assert.equal(dash.totalStockValuePurchase, 120000, 'dashboard = the one unit still in branch')
+  const sales = await reports.getSalesReport(admin, { branchId: b.id })
+  assert.equal(sales.summary.totalQuantity, 1)
+  assert.equal(sales.summary.totalRevenue, inv.totalAmount)
+
+  // Stock In "View": the purchase record still shows TCS-1 (now sold) + TCS-2
+  const hin = await stock.getStockHistory(admin, { type: 'in', branchId: b.id })
+  const rec = hin.items.find(i => i.id === si.id)
+  const shown = [...rec.serialNumbers, ...(rec.movedSerialNumbers || [])].map(x => `${x.serialNumber}:${x.status}`).sort()
+  assert.deepEqual(shown, ['TCS-1:SOLD', 'TCS-2:AVAILABLE'])
+  assert.deepEqual(rec.serialNumbers.map(x => x.serialNumber), ['TCS-2'], 'edit form still sees only its own editable serials')
+  // Stock Out "View": the dealer invoice line shows the serial
+  const hout = await stock.getStockHistory(admin, { type: 'out', branchId: b.id })
+  assert.deepEqual(hout.items.find(i => i.invoiceId === inv.id).serialNumbers.map(x => x.serialNumber), ['TCS-1'])
+})
+
+test('invoice numbers: failed invoice burns no number; existing numbers are skipped', async () => {
+  const b = await prisma.branch.create({ data: { name: 'Num Branch', code: 'NB' } })
+  const admin = await prisma.user.create({ data: { name: 'adminNB', email: 'adminNB@t.local', password: 'x', role: 'BRANCH_ADMIN', branchId: b.id }, include: { permissions: true } })
+  await settingsSvc.updateSettings(b.id, { invoicePrefix: 'NB', resetInvoiceMonthly: false }, admin)
+  const p = await products.createProduct({ name: 'NumItem', sku: sku(), hasSerialNumbers: false }, admin)
+  await stock.stockIn({ productId: p.id, branchId: b.id, quantity: 3, purchasePrice: 10 }, admin)
+  const mk = (q) => invoices.createInvoice({ branchId: b.id, customerName: 'C', items: [{ productId: p.id, quantity: q, sellingPrice: 20 }] }, admin)
+  assert.equal((await mk(1)).invoiceNumber, 'NB-001')
+  await expectReject(mk(50), /stock/i)
+  assert.equal((await mk(1)).invoiceNumber, 'NB-002', 'failed invoice did not use up NB-002')
+  // someone typed NB-003 by hand → generator skips it
+  await invoices.createInvoice({ branchId: b.id, customerName: 'C', invoiceNumber: 'NB-003', items: [{ productId: p.id, quantity: 1, sellingPrice: 20 }] }, admin)
+  await stock.stockIn({ productId: p.id, branchId: b.id, quantity: 1, purchasePrice: 10 }, admin)
+  const { previewInvoiceNumber } = await import('../src/utils/generateInvoiceNo.js')
+  const preview = await previewInvoiceNumber(b.id)
+  const next = (await mk(1)).invoiceNumber
+  assert.equal(next, preview, 'preview shows the number really used')
+  assert.notEqual(next, 'NB-003')
+  assert.ok(next === 'NB-004' || next === 'NB-005', next)
+})
+
+test('purchase report ignores old Give Stock rows saved as PURCHASE', async () => {
+  const b = await prisma.branch.create({ data: { name: 'Pur Branch', code: 'PB' } })
+  const admin = await prisma.user.create({ data: { name: 'adminPB', email: 'adminPB@t.local', password: 'x', role: 'BRANCH_ADMIN', branchId: b.id }, include: { permissions: true } })
+  const p = await products.createProduct({ name: 'PurItem', sku: sku(), hasSerialNumbers: false }, admin)
+  await stock.stockIn({ productId: p.id, branchId: b.id, quantity: 5, purchasePrice: 100 }, admin)
+  const dl = await prisma.dealer.create({ data: { name: 'Legacy Dealer', branchId: b.id } })
+  // legacy supply row (before the origin column) and a real purchase from the dealer
+  await prisma.stockIn.create({ data: { productId: p.id, branchId: b.id, quantity: 2, purchasePrice: 100, dealerId: dl.id, origin: 'PURCHASE', sourceNote: 'Dealer supply: Legacy Dealer', createdBy: admin.id } })
+  await prisma.stockIn.create({ data: { productId: p.id, branchId: b.id, quantity: 1, purchasePrice: 90, dealerId: dl.id, origin: 'PURCHASE', sourceNote: 'bought from dealer', createdBy: admin.id } })
+  const r = await reports.getPurchaseReport(admin, { branchId: b.id })
+  assert.equal(r.summary.totalPurchase, 500 + 90)
+  const all = await reports.getAllBranchesReport(ctx.superAdmin, {})
+  assert.equal(all.branches.find(x => x.branchId === b.id).totalPurchase, 590)
+})
+
+test('repair script: dry run changes nothing; apply fixes a stuck past-stock serial; rollback restores', async () => {
+  const { execFileSync } = await import('node:child_process')
+  const fs = await import('node:fs'); const os = await import('node:os'); const path = await import('node:path')
+  const b = await prisma.branch.create({ data: { name: 'Repair Branch', code: 'RB' } })
+  const admin = await prisma.user.create({ data: { name: 'adminRB', email: 'adminRB@t.local', password: 'x', role: 'BRANCH_ADMIN', branchId: b.id }, include: { permissions: true } })
+  const p = await products.createProduct({ name: 'RepairItem', sku: sku(), hasSerialNumbers: true }, admin)
+  await stock.stockIn({ productId: p.id, branchId: b.id, quantity: 2, purchasePrice: 90000, serialNumbers: ['RP-1', 'RP-2'] }, admin)
+  const dl = await prisma.dealer.create({ data: { name: 'Repair Dealer', branchId: b.id } })
+  // what old versions saved: past stock lists RP-1 but the branch serial stayed AVAILABLE
+  await prisma.dealerHistoricalStock.create({ data: { dealerId: dl.id, type: 'IN', productId: p.id, productName: p.name, quantity: 1, serialNumbers: ['RP-1'], usedSerialNumbers: [] } })
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'repair-'))
+  const script = path.resolve('scripts/stock-repair.js')
+  const run = (...a) => execFileSync('node', [script, ...a], { cwd: dir, env: process.env, encoding: 'utf8' })
+  run()
+  assert.equal(await qty(p.id, b.id), 2, 'dry run changes nothing')
+  const out = run('--apply')
+  assert.match(out, /RP-1/)
+  assert.equal(await qty(p.id, b.id), 1)
+  assert.equal((await prisma.serialNumber.findFirst({ where: { serialNumber: 'RP-1', productId: p.id } })).status, 'DEALER_HISTORICAL')
+  const log = fs.readdirSync(dir).find(f => f.startsWith('stock-repair-log-'))
+  run('--rollback', path.join(dir, log))
+  assert.equal(await qty(p.id, b.id), 2)
+  assert.equal((await prisma.serialNumber.findFirst({ where: { serialNumber: 'RP-1', productId: p.id } })).status, 'AVAILABLE')
+  run('--apply') // leave it repaired
+})
+
 // ── Final invariant — no negative stock anywhere ─────────────────────────────
 test('invariant: no ProductStock row is negative', async () => {
   assert.equal(await prisma.productStock.count({ where: { currentStock: { lt: 0 } } }), 0)

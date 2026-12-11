@@ -1,0 +1,233 @@
+// Stock repair for data saved by older versions. DELETES NOTHING.
+//
+//   node scripts/stock-repair.js                  → DRY RUN: only shows what it would fix
+//   node scripts/stock-repair.js --apply          → makes the fixes, writes a log file
+//   node scripts/stock-repair.js --rollback FILE  → undoes a run using its log file
+//
+// What it fixes:
+//  1. A serial number that is in a dealer's "Add Past Stock" record (same
+//     product) but is still AVAILABLE in a branch. The unit is with the dealer
+//     (or already billed by the dealer), so it is moved out of branch stock:
+//     serial → DEALER_HISTORICAL (or SOLD if billed) and branch stock − 1.
+//  2. A serial typed on a dealer invoice for a free-text past-stock item while
+//     the same serial is still AVAILABLE in a branch → SOLD, branch stock − 1.
+//  3. Serial-tracked products whose stock number differs from the number of
+//     AVAILABLE serials, where the stock movements (stock in / sales / dealer /
+//     transfers) agree with the serial count → stock number set to that count.
+//     (Only when both independent sources agree; everything else is listed for
+//     manual checking.)
+import fs from 'node:fs'
+import prisma from '../src/config/db.js'
+import { loadClassifiedDealerStockIns } from '../src/modules/dealers/dealerInventory.js'
+
+const args = process.argv.slice(2)
+const APPLY = args.includes('--apply')
+const rbIdx = args.indexOf('--rollback')
+const norm = (s) => String(s ?? '').trim().toUpperCase()
+const k = (a, b) => `${a}::${b}`
+
+// ── Rollback ────────────────────────────────────────────────────────────────
+if (rbIdx !== -1) {
+  const file = args[rbIdx + 1]
+  if (!file || !fs.existsSync(file)) { console.error('Give the log file: --rollback stock-repair-log-XXXX.json'); process.exit(1) }
+  const log = JSON.parse(fs.readFileSync(file, 'utf8'))
+  await prisma.$transaction(async (tx) => {
+    for (const c of [...log.changes].reverse()) {
+      if (c.kind === 'serial') await tx.serialNumber.update({ where: { id: c.serialId }, data: c.before })
+      if (c.kind === 'stock') {
+        await tx.productStock.update({
+          where: { productId_branchId: { productId: c.productId, branchId: c.branchId } },
+          data: { currentStock: { increment: c.before - c.after } },
+        })
+      }
+    }
+  }, { timeout: 120000 })
+  console.log(`Rolled back ${log.changes.length} change(s) from ${file}`)
+  await prisma.$disconnect()
+  process.exit(0)
+}
+
+// ── Load ────────────────────────────────────────────────────────────────────
+const [products, branches, productStocks, serials, classifiedDealerRows, plainStockIns, stockOuts, transferItems, hist] = await Promise.all([
+  prisma.product.findMany({ select: { id: true, name: true, sku: true, hasSerialNumbers: true } }),
+  prisma.branch.findMany({ select: { id: true, name: true } }),
+  prisma.productStock.findMany({ select: { productId: true, branchId: true, currentStock: true } }),
+  prisma.serialNumber.findMany({ select: { id: true, serialNumber: true, productId: true, branchId: true, status: true, stockInId: true, dealerInvoiceId: true, dealerBillingStatus: true, historicalStockId: true, createdAt: true } }),
+  loadClassifiedDealerStockIns(prisma, {}),
+  prisma.stockIn.findMany({ where: { dealerId: null }, select: { productId: true, branchId: true, quantity: true } }),
+  prisma.stockOut.findMany({ select: { id: true, productId: true, branchId: true, quantity: true, manualSerialNumbers: true, invoiceId: true, invoice: { select: { invoiceNumber: true, dealerId: true } } } }),
+  prisma.stockTransferItem.findMany({ select: { productId: true, quantity: true, transfer: { select: { fromBranchId: true, toBranchId: true, status: true } } } }),
+  prisma.dealerHistoricalStock.findMany({ where: { type: 'IN' }, select: { id: true, createdAt: true, dealerId: true, productId: true, productName: true, serialNumbers: true, usedSerialNumbers: true, dealer: { select: { name: true } } } }),
+])
+const productById = new Map(products.map(p => [p.id, p]))
+const branchName = new Map(branches.map(b => [b.id, b.name]))
+const stockByKey = new Map(productStocks.map(ps => [k(ps.productId, ps.branchId), ps.currentStock]))
+const histById = new Map(hist.map(h => [h.id, h]))
+
+const planSerial = []   // { serial, data, reason }
+const stockDelta = new Map()
+const manualReview = []
+
+// Serial → past-stock records / dealer invoices that typed it
+const histBySerial = new Map()
+for (const h of hist) for (const sn of h.serialNumbers || []) {
+  const n = norm(sn)
+  if (!histBySerial.has(n)) histBySerial.set(n, [])
+  histBySerial.get(n).push(h)
+}
+const typedOnDealerInvoice = new Map()
+for (const so of stockOuts) {
+  if (!so.invoice?.dealerId) continue
+  for (const sn of so.manualSerialNumbers || []) {
+    const n = norm(sn)
+    if (!typedOnDealerInvoice.has(n)) typedOnDealerInvoice.set(n, [])
+    typedOnDealerInvoice.get(n).push(so)
+  }
+}
+const rowsBySerial = new Map()
+for (const s of serials) {
+  const n = norm(s.serialNumber)
+  if (!rowsBySerial.has(n)) rowsBySerial.set(n, [])
+  rowsBySerial.get(n).push(s)
+}
+
+// ── 1 + 2. AVAILABLE serials that are already with a dealer / billed ─────────
+for (const s of serials) {
+  if (s.status !== 'AVAILABLE') continue
+  const n = norm(s.serialNumber)
+  const hs = histBySerial.get(n) || []
+  if (!hs.length) continue
+  const where = { serialNumber: s.serialNumber, product: productById.get(s.productId)?.name, branch: branchName.get(s.branchId) }
+
+  // Another serial row (other product / other spelling) already stands for this unit.
+  const others = (rowsBySerial.get(n) || []).filter(o => o.id !== s.id)
+  if (others.length) { manualReview.push({ ...where, why: `Same serial has another record (${others.map(o => o.status).join(', ')})` }); continue }
+
+  const same = hs.filter(h => h.productId === s.productId)
+  const manual = hs.filter(h => !h.productId)
+  if (same.length > 1 || (!same.length && manual.length > 1)) { manualReview.push({ ...where, why: 'Serial is in more than one dealer past-stock record' }); continue }
+
+  if (same.length === 1) {
+    const h = same[0]
+    const billed = (h.usedSerialNumbers || []).some(u => norm(u) === n)
+    let dealerInvoiceId = null
+    if (billed) {
+      const so = (typedOnDealerInvoice.get(n) || []).find(x => x.invoice.dealerId === h.dealerId)
+      dealerInvoiceId = so?.invoiceId || null
+    }
+    planSerial.push({
+      serial: s,
+      data: billed
+        ? { status: 'SOLD', dealerBillingStatus: 'BILLED', historicalStockId: h.id, dealerInvoiceId }
+        : { status: 'DEALER_HISTORICAL', dealerBillingStatus: 'UNBILLED', historicalStockId: h.id },
+      reason: `In past stock of dealer "${h.dealer?.name}"${billed ? ' and already billed' : ''}`,
+    })
+  } else if (manual.length === 1) {
+    const h = manual[0]
+    const billed = (h.usedSerialNumbers || []).some(u => norm(u) === n)
+    if (!billed) {
+      manualReview.push({ ...where, why: `With dealer "${h.dealer?.name}" as free-text item "${h.productName}" (not billed yet). Edit that past-stock record and pick the product so the serial is linked.` })
+      continue
+    }
+    planSerial.push({ serial: s, data: { status: 'SOLD' }, reason: `Billed by dealer "${h.dealer?.name}" as free-text item "${h.productName}"` })
+  } else {
+    manualReview.push({ ...where, why: `In dealer past stock under a different product (${hs.map(h => h.productName || productById.get(h.productId)?.name).join(', ')})` })
+    continue
+  }
+  const key = k(s.productId, s.branchId)
+  stockDelta.set(key, (stockDelta.get(key) || 0) - 1)
+}
+
+// Apply the serial plan in memory to compute the projected state for step 3.
+const projected = serials.map(s => {
+  const p = planSerial.find(x => x.serial.id === s.id)
+  return p ? { ...s, ...p.data } : s
+})
+const projectedStock = new Map(stockByKey)
+for (const [key, d] of stockDelta) projectedStock.set(key, Math.max(0, (projectedStock.get(key) ?? 0) + d))
+
+// ── 3. Serial products: stock number vs AVAILABLE serials vs movements ──────
+const exp = new Map()
+const add = (productId, branchId, qty) => {
+  if (!productId || !branchId) return
+  exp.set(k(productId, branchId), (exp.get(k(productId, branchId)) || 0) + qty)
+}
+for (const si of plainStockIns) add(si.productId, si.branchId, si.quantity)
+for (const si of classifiedDealerRows) add(si.productId, si.branchId, si.kind === 'GIVEN' ? -si.quantity : si.quantity)
+for (const so of stockOuts) if (so.productId && !so.invoice?.dealerId) add(so.productId, so.branchId, -so.quantity)
+for (const t of transferItems) {
+  if (t.transfer.status !== 'COMPLETED') continue
+  add(t.productId, t.transfer.fromBranchId, -t.quantity)
+  add(t.productId, t.transfer.toBranchId, t.quantity)
+}
+for (const s of projected) {
+  if (s.status === 'DAMAGED') add(s.productId, s.branchId, -1)
+  const h = s.historicalStockId && histById.get(s.historicalStockId)
+  if (h && (s.stockInId || s.createdAt < h.createdAt)) add(s.productId, s.branchId, -1)
+}
+const avail = new Map()
+for (const s of projected) if (s.status === 'AVAILABLE') avail.set(k(s.productId, s.branchId), (avail.get(k(s.productId, s.branchId)) || 0) + 1)
+
+const stockSet = [] // { productId, branchId, before, after }
+for (const ps of productStocks) {
+  const p = productById.get(ps.productId)
+  if (!p?.hasSerialNumbers) continue
+  const key = k(ps.productId, ps.branchId)
+  const now = projectedStock.get(key) ?? 0
+  const a = avail.get(key) || 0
+  if (now === a) continue
+  const expected = exp.get(key) ?? 0
+  const row = { product: p.name, sku: p.sku, branch: branchName.get(ps.branchId), stockShown: now, availableSerials: a, byMovements: expected }
+  if (expected === a) stockSet.push({ productId: ps.productId, branchId: ps.branchId, after: a, ...row })
+  else manualReview.push({ ...row, why: 'Stock number, serial count and movements do not agree — check this product by hand' })
+}
+
+// ── Report ──────────────────────────────────────────────────────────────────
+console.log(APPLY ? '==== STOCK REPAIR — APPLYING ====' : '==== STOCK REPAIR — DRY RUN (nothing is changed) ====')
+console.log(`\n1/2. Serials to move out of branch stock: ${planSerial.length}`)
+for (const p of planSerial) console.log(`  ${p.serial.serialNumber}  [${productById.get(p.serial.productId)?.name} @ ${branchName.get(p.serial.branchId)}]  → ${p.data.status}   (${p.reason})`)
+console.log(`\n3. Serial products whose stock number will be corrected: ${stockSet.length}`)
+for (const r of stockSet) console.log(`  ${r.product} @ ${r.branch}: ${r.stockShown} → ${r.after}`)
+console.log(`\nNeeds a manual look (NOT changed): ${manualReview.length}`)
+for (const r of manualReview.slice(0, 60)) console.log(`  ${r.serialNumber ? r.serialNumber + '  ' : ''}${r.product ?? ''} @ ${r.branch ?? ''}: ${r.why}`)
+if (manualReview.length > 60) console.log(`  … ${manualReview.length - 60} more in the report file`)
+
+const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+fs.writeFileSync(`stock-repair-plan-${stamp}.json`, JSON.stringify({ planSerial: planSerial.map(p => ({ serialId: p.serial.id, serialNumber: p.serial.serialNumber, set: p.data, reason: p.reason })), stockSet, manualReview }, null, 2))
+
+if (!APPLY) {
+  console.log(`\nPlan saved to stock-repair-plan-${stamp}.json`)
+  console.log('Nothing was changed. Run again with --apply to make these fixes.')
+  await prisma.$disconnect()
+  process.exit(0)
+}
+
+// ── Apply (one transaction: all or nothing) ─────────────────────────────────
+const changes = []
+await prisma.$transaction(async (tx) => {
+  for (const p of planSerial) {
+    const cur = await tx.serialNumber.findUnique({ where: { id: p.serial.id } })
+    if (!cur || cur.status !== 'AVAILABLE') continue // changed meanwhile → skip
+    const before = Object.fromEntries(Object.keys(p.data).map(f => [f, cur[f]]))
+    before.status = cur.status
+    await tx.serialNumber.update({ where: { id: cur.id }, data: p.data })
+    changes.push({ kind: 'serial', serialId: cur.id, serialNumber: cur.serialNumber, before, after: p.data })
+    const ps = await tx.productStock.findUnique({ where: { productId_branchId: { productId: cur.productId, branchId: cur.branchId } } })
+    if (ps && ps.currentStock > 0) {
+      await tx.productStock.update({ where: { id: ps.id }, data: { currentStock: { decrement: 1 } } })
+      changes.push({ kind: 'stock', productId: cur.productId, branchId: cur.branchId, before: ps.currentStock, after: ps.currentStock - 1 })
+    }
+  }
+  for (const r of stockSet) {
+    const ps = await tx.productStock.findUnique({ where: { productId_branchId: { productId: r.productId, branchId: r.branchId } } })
+    if (!ps || ps.currentStock === r.after) continue
+    await tx.productStock.update({ where: { id: ps.id }, data: { currentStock: r.after } })
+    changes.push({ kind: 'stock', productId: r.productId, branchId: r.branchId, product: r.product, branch: r.branch, before: ps.currentStock, after: r.after })
+  }
+}, { timeout: 120000 })
+
+const logFile = `stock-repair-log-${stamp}.json`
+fs.writeFileSync(logFile, JSON.stringify({ appliedAt: new Date().toISOString(), changes }, null, 2))
+console.log(`\nApplied ${changes.length} change(s). Log: ${logFile}`)
+console.log(`To undo: node scripts/stock-repair.js --rollback ${logFile}`)
+await prisma.$disconnect()

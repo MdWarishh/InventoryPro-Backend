@@ -137,16 +137,16 @@ export const createInvoice = async (data, user) => {
   const totalAmount = subtotal + gstAmount - Number(discount)
 
   if (customInvoiceNumber?.trim()) {
-    const dup = await prisma.invoice.findFirst({ where: { invoiceNumber: customInvoiceNumber.trim(), branchId } })
+    const dup = await prisma.invoice.findFirst({ where: { invoiceNumber: customInvoiceNumber.trim() } })
     if (dup) throw { statusCode: 400, message: `Invoice number "${customInvoiceNumber}" already exists.` }
   }
-  // Counter always advances once so the "next number" preview stays correct.
-  const generatedNumber = await generateInvoiceNumber(branchId)
-  const invoiceNumber = customInvoiceNumber?.trim() || generatedNumber
-
   let invoice
   try {
     invoice = await prisma.$transaction(async (tx) => {
+      // Counter always advances once so the "next number" preview stays correct.
+      // It runs inside the transaction, so a failed invoice does not burn a number.
+      const generatedNumber = await generateInvoiceNumber(branchId, tx)
+      const invoiceNumber = customInvoiceNumber?.trim() || generatedNumber
       const inv = await tx.invoice.create({
         data: {
           invoiceNumber, branchId,
@@ -328,6 +328,26 @@ async function processInvoiceItems(tx, ctx) {
       // ── 3B. Real product sold without serials — dealer balance check ──────
       if (item.productId && allSerialIds.length === 0) {
         const { balance } = await getDealerProductBalance(tx, dealerId, item.productId)
+        // Serial-tracked units the dealer holds must be billed by serial, otherwise
+        // the unit stays "unbilled" in the dealer's serial list while the quantity
+        // balance already counts it as sold. Only units without a serial record
+        // (old / quantity-only stock) may be billed by quantity.
+        if (item.product?.hasSerialNumbers) {
+          const dealerStockIns = await tx.stockIn.findMany({ where: { dealerId }, select: { id: true } })
+          const heldSerials = await tx.serialNumber.count({
+            where: {
+              productId: item.productId,
+              OR: [
+                { status: 'TRANSFERRED', stockInId: { in: dealerStockIns.map(s => s.id) } },
+                { status: 'DEALER_HISTORICAL', historicalStock: { dealerId } },
+              ],
+              AND: [{ OR: [{ dealerBillingStatus: 'UNBILLED' }, { dealerBillingStatus: null }] }],
+            },
+          })
+          if (item.quantity > Math.max(0, balance - heldSerials)) {
+            throw { statusCode: 400, message: `Select serial numbers for "${label}".` }
+          }
+        }
         if (item.quantity > balance) {
           throw {
             statusCode: 400,
@@ -638,7 +658,7 @@ export const updateInvoice = async (id, data, user) => {
 
   let invoiceNumberToSave = existing.invoiceNumber
   if (newInvoiceNumber?.trim() && newInvoiceNumber.trim() !== existing.invoiceNumber) {
-    const dup = await prisma.invoice.findFirst({ where: { invoiceNumber: newInvoiceNumber.trim(), branchId, NOT: { id } } })
+    const dup = await prisma.invoice.findFirst({ where: { invoiceNumber: newInvoiceNumber.trim(), NOT: { id } } })
     if (dup) throw { statusCode: 400, message: `Invoice number "${newInvoiceNumber}" already exists.` }
     invoiceNumberToSave = newInvoiceNumber.trim()
   }

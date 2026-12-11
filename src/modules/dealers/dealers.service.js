@@ -1,6 +1,6 @@
 import prisma from '../../config/db.js'
 import ExcelJS from 'exceljs'
-import { decrementBranchStock, incrementBranchStock, lockKey } from '../../utils/stockLedger.js'
+import { decrementBranchStock, incrementBranchStock, lockKey, startOfDayFromInput, endOfDayFromInput } from '../../utils/stockLedger.js'
 import { notifyInventoryChanged } from '../../sse/sse.manager.js'
 import {
   loadClassifiedDealerStockIns, getDealerProductBalance, getDealerBalances, histOriginalQty, histUsedQty,
@@ -314,8 +314,8 @@ export const getDealerStockInHistory = async (dealerId, { page = 1, limit = 20, 
   if (startDate || endDate) {
     where.date = {}
     histWhere.date = {}
-    if (startDate) { where.date.gte = new Date(startDate); histWhere.date.gte = new Date(startDate) }
-    if (endDate)   { where.date.lte = new Date(endDate);   histWhere.date.lte = new Date(endDate) }
+    if (startDate) { where.date.gte = startOfDayFromInput(startDate); histWhere.date.gte = startOfDayFromInput(startDate) }
+    if (endDate)   { where.date.lte = endOfDayFromInput(endDate);   histWhere.date.lte = endOfDayFromInput(endDate) }
   }
 
   const [realHistory, historicalIns, realTotal, histTotal] = await Promise.all([
@@ -698,8 +698,8 @@ export const getDealerInvoices = async (dealerId, { page = 1, limit = 20, startD
   const where = { dealerId }
   if (startDate || endDate) {
     where.date = {}
-    if (startDate) where.date.gte = new Date(startDate)
-    if (endDate) where.date.lte = new Date(endDate)
+    if (startDate) where.date.gte = startOfDayFromInput(startDate)
+    if (endDate) where.date.lte = endOfDayFromInput(endDate)
   }
 
   const skip = (Number(page) - 1) * Number(limit)
@@ -733,8 +733,8 @@ export const getDealerMainInvoices = async (dealerId, { page = 1, limit = 20, st
   const where = { dealerId }
   if (startDate || endDate) {
     where.date = {}
-    if (startDate) where.date.gte = new Date(startDate)
-    if (endDate) where.date.lte = new Date(endDate)
+    if (startDate) where.date.gte = startOfDayFromInput(startDate)
+    if (endDate) where.date.lte = endOfDayFromInput(endDate)
   }
 
   const skip = (Number(page) - 1) * Number(limit)
@@ -1474,8 +1474,8 @@ export const exportDealerStockReportExcel = async (dealerId, startDate, endDate)
   if (!dealer) throw { statusCode: 404, message: 'Dealer not found.' }
 
   const dateFilter = {}
-  if (startDate) dateFilter.gte = new Date(startDate)
-  if (endDate) dateFilter.lte = new Date(endDate)
+  if (startDate) dateFilter.gte = startOfDayFromInput(startDate)
+  if (endDate) dateFilter.lte = endOfDayFromInput(endDate)
 
   const [stockIns, invoiceStockOuts, historical] = await Promise.all([
     prisma.stockIn.findMany({

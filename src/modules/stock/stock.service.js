@@ -423,6 +423,66 @@ export const deleteStockOut = async (id, user) => {
 
 // ─── GET HISTORY ──────────────────────────────────────────────────────────────
 
+// A purchase stock-in owns the serials created with it, but giving a unit to a
+// dealer (or a sales return / dealer-supply edit) re-points the serial's
+// stockInId to the dealer record, so the purchase record's "View" lost those
+// serials. Serials are created in the same transaction as their stock-in, so a
+// serial created within a few seconds after a purchase stock-in of the same
+// product, and no longer linked to another purchase record, belongs to it.
+// Returned as movedSerialNumbers for display only - nothing is written.
+const SERIAL_LINK_WINDOW_MS = 10_000
+async function attachMovedPurchaseSerials(items) {
+  const serialItems = items.filter(i => i.product?.hasSerialNumbers && i.createdAt)
+  if (!serialItems.length) return
+  const productIds = [...new Set(serialItems.map(i => i.productId))]
+  const times = serialItems.map(i => new Date(i.createdAt).getTime())
+  const from = new Date(Math.min(...times) - 1000)
+  const to = new Date(Math.max(...times) + SERIAL_LINK_WINDOW_MS)
+
+  const [moved, owners] = await Promise.all([
+    prisma.serialNumber.findMany({
+      where: {
+        productId: { in: productIds },
+        createdAt: { gte: from, lte: to },
+        OR: [
+          { stockInId: null, historicalStockId: null },
+          { stockIn: { dealerId: { not: null }, origin: { in: ['DEALER_SUPPLY', 'SALES_RETURN'] } } },
+        ],
+      },
+      select: { id: true, serialNumber: true, status: true, productId: true, createdAt: true },
+    }),
+    // Every purchase-type stock-in in the window (also those not on this page),
+    // so a serial is only ever attributed to the record it was created with.
+    prisma.stockIn.findMany({
+      where: {
+        productId: { in: productIds },
+        origin: 'PURCHASE',
+        createdAt: { gte: new Date(from.getTime() - SERIAL_LINK_WINDOW_MS), lte: to },
+      },
+      select: { id: true, productId: true, createdAt: true },
+    }),
+  ])
+  if (!moved.length) return
+
+  const byId = new Map(serialItems.map(i => [i.id, i]))
+  for (const s of moved) {
+    const t = new Date(s.createdAt).getTime()
+    let owner = null
+    for (const o of owners) {
+      if (o.productId !== s.productId) continue
+      const ot = new Date(o.createdAt).getTime()
+      if (ot > t + 1000 || t - ot > SERIAL_LINK_WINDOW_MS) continue
+      if (!owner || ot > new Date(owner.createdAt).getTime()) owner = o
+    }
+    const item = owner && byId.get(owner.id)
+    if (!item) continue
+    if (item.serialNumbers.some(x => x.id === s.id)) continue
+    // Kept apart from serialNumbers: the edit form treats those as this record's
+    // own editable serials.
+    ;(item.movedSerialNumbers ||= []).push({ id: s.id, serialNumber: s.serialNumber, status: s.status })
+  }
+}
+
 export const getStockHistory = async (user, { type, page = 1, limit = 20, branchId, productId, startDate, endDate } = {}) => {
   const skip = (page - 1) * limit
   const branchFilter = user.role === 'SUPER_ADMIN' ? (branchId ? { branchId } : {}) : { branchId: user.branchId }
@@ -450,6 +510,7 @@ export const getStockHistory = async (user, { type, page = 1, limit = 20, branch
       }),
       prisma.stockIn.count({ where }),
     ])
+    await attachMovedPurchaseSerials(items)
     return { items, pagination: { total, page: Number(page), limit: Number(limit), pages: Math.ceil(total / limit) } }
   }
 
@@ -482,6 +543,14 @@ export const getStockHistory = async (user, { type, page = 1, limit = 20, branch
       serials = so.invoice.dealerSerials
         .filter(s => s.productId === so.productId)
         .map(s => ({ id: s.id, serialNumber: s.serialNumber, status: 'SOLD' }))
+    }
+    // Serials typed by hand on the invoice (dealer past stock / untracked units).
+    if (so.manualSerialNumbers?.length) {
+      const seen = new Set(serials.map(s => String(s.serialNumber).trim().toUpperCase()))
+      const typed = so.manualSerialNumbers
+        .filter(sn => sn && !seen.has(String(sn).trim().toUpperCase()))
+        .map((sn, i) => ({ id: `manual_${so.id}_${i}`, serialNumber: sn, status: 'SOLD' }))
+      serials = [...serials, ...typed]
     }
     const { purchasePrice, ...rest } = so
     return {

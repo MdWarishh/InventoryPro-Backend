@@ -1,5 +1,19 @@
 import prisma from '../../config/db.js'
+import { startOfDayFromInput, endOfDayFromInput } from '../../utils/stockLedger.js'
 import { generateExcelReport } from '../../utils/excelParser.js'
+import { loadClassifiedDealerStockIns } from '../dealers/dealerInventory.js'
+
+// Old "Give Stock" rows (saved before the origin column existed) are stored as
+// origin PURCHASE although they are stock moved TO a dealer, not a purchase.
+// Uses the same classification as every dealer screen; real purchases from a
+// dealer (SUPPLIER) stay in.
+const withoutDealerTransfers = async (rows) => {
+  const ids = rows.filter(r => r.dealerId).map(r => r.id)
+  if (!ids.length) return rows
+  const classified = await loadClassifiedDealerStockIns(prisma, { id: { in: ids } })
+  const transfers = new Set(classified.filter(c => c.kind !== 'SUPPLIER').map(c => c.id))
+  return transfers.size ? rows.filter(r => !transfers.has(r.id)) : rows
+}
 
 const getBranchFilter = (user, branchId) => {
   const resolvedBranchId = typeof branchId === 'object' && branchId !== null
@@ -165,8 +179,8 @@ export const getSalesReport = async (user, { branchId, startDate, endDate, group
   const filter = getBranchFilter(user, branchId)
   filter.invoiceId = { not: null }
   const dateFilter = {}
-  if (startDate) dateFilter.gte = new Date(startDate)
-  if (endDate) dateFilter.lte = new Date(endDate)
+  if (startDate) dateFilter.gte = startOfDayFromInput(startDate)
+  if (endDate) dateFilter.lte = endOfDayFromInput(endDate)
   if (Object.keys(dateFilter).length) filter.date = dateFilter
 
   // Line-items — table/product breakdown ke liye, quantity ke liye bhi
@@ -223,18 +237,18 @@ export const getPurchaseReport = async (user, { branchId, startDate, endDate } =
 
   if (startDate || endDate) {
     filter.date = {}
-    if (startDate) filter.date.gte = new Date(startDate)
-    if (endDate) filter.date.lte = new Date(endDate)
+    if (startDate) filter.date.gte = startOfDayFromInput(startDate)
+    if (endDate) filter.date.lte = endOfDayFromInput(endDate)
   }
 
   const histDateFilter = { ...histFilter, type: 'IN' }
   if (startDate || endDate) {
     histDateFilter.date = {}
-    if (startDate) histDateFilter.date.gte = new Date(startDate)
-    if (endDate) histDateFilter.date.lte = new Date(endDate)
+    if (startDate) histDateFilter.date.gte = startOfDayFromInput(startDate)
+    if (endDate) histDateFilter.date.lte = endOfDayFromInput(endDate)
   }
 
-  const [purchases, historicalIn] = await Promise.all([
+  const [purchasesRaw, historicalIn] = await Promise.all([
     prisma.stockIn.findMany({
       where: filter,
       include: {
@@ -254,6 +268,8 @@ export const getPurchaseReport = async (user, { branchId, startDate, endDate } =
       orderBy: { date: 'desc' },
     }),
   ])
+
+  const purchases = await withoutDealerTransfers(purchasesRaw)
 
   // ✅ Historical ko StockIn jaisi shape mein normalize karo taaki downloadReport/UI same rahe
   const normalizedHistorical = historicalIn.map(h => ({
@@ -312,8 +328,8 @@ export const getAllBranchesReport = async (user, { startDate, endDate } = {}) =>
   const dateFilter = {}
   if (startDate || endDate) {
     dateFilter.date = {}
-    if (startDate) dateFilter.date.gte = new Date(startDate)
-    if (endDate) dateFilter.date.lte = new Date(endDate)
+    if (startDate) dateFilter.date.gte = startOfDayFromInput(startDate)
+    if (endDate) dateFilter.date.lte = endOfDayFromInput(endDate)
   }
 
   const branches = await prisma.branch.findMany({ where: { isActive: true } })
@@ -321,15 +337,16 @@ export const getAllBranchesReport = async (user, { startDate, endDate } = {}) =>
   const branchReports = await Promise.all(
     branches.map(async (branch) => {
       // ✅ FIX — aggregate hataya, findMany + reduce (quantity × price sahi calculate karne ke liye)
-      const [salesRows, purchaseRows, historicalIn, stockData] = await Promise.all([
+      const [salesRows, purchaseRowsRaw, historicalIn, stockData] = await Promise.all([
        prisma.stockOut.findMany({ where: { branchId: branch.id, invoiceId: { not: null }, ...dateFilter }, select: { sellingPrice: true, quantity: true, invoiceId: true } }),
-        prisma.stockIn.findMany({ where: { branchId: branch.id, origin: 'PURCHASE', ...dateFilter }, select: { purchasePrice: true, quantity: true } }), // ✅ origin filter
+        prisma.stockIn.findMany({ where: { branchId: branch.id, origin: 'PURCHASE', ...dateFilter }, select: { id: true, dealerId: true, purchasePrice: true, quantity: true } }), // ✅ origin filter
         prisma.dealerHistoricalStock.findMany({
           where: { type: 'IN', dealer: { branchId: branch.id }, ...dateFilter },
           select: { purchasePrice: true, quantity: true, serialNumbers: true },
         }),
         prisma.productStock.aggregate({ where: { branchId: branch.id }, _sum: { currentStock: true } }),
       ])
+      const purchaseRows = await withoutDealerTransfers(purchaseRowsRaw)
 
     const salesInvoiceIds = [...new Set(salesRows.map(s => s.invoiceId))]
 const salesInvoices = salesInvoiceIds.length
@@ -418,7 +435,7 @@ export const getGSTReport = async (user, { branchId, month, year, type = 'summar
       orderBy: { date: 'asc' },
     })
 
-  return purchases
+  return (await withoutDealerTransfers(purchases))
   .filter(p => p.product) // ✅ null product wale skip
   .map(p => ({
     date: p.date,
@@ -436,10 +453,11 @@ export const getGSTReport = async (user, { branchId, month, year, type = 'summar
   }))
   }
 
-  const [salesData, purchaseData] = await Promise.all([
+  const [salesData, purchaseDataRaw] = await Promise.all([
     prisma.stockOut.findMany({ where: filter, include: { product: { select: { gstRate: true } } } }),
     prisma.stockIn.findMany({ where: purchaseFilter, include: { product: { select: { gstRate: true } } } }), // ✅ FIX
   ])
+  const purchaseData = await withoutDealerTransfers(purchaseDataRaw)
 
  const salesByRate = {}
 for (const s of salesData) {

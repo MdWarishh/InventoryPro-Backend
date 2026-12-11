@@ -1,4 +1,5 @@
 import prisma from '../../config/db.js'
+import { startOfDayFromInput, endOfDayFromInput } from '../../utils/stockLedger.js'
 
 // ─── Helper: branch filter based on role ─────────────────────────────────────
 const branchWhere = (user, branchId) => {
@@ -91,7 +92,7 @@ export const getBreakdown = async (user, { branchId, startDate, endDate } = {}) 
     ...branchWhere(user, branchId),
     invoiceId: { not: null },   // ✅ FIX
     ...(startDate || endDate
-      ? { date: { ...(startDate && { gte: new Date(startDate) }), ...(endDate && { lte: new Date(endDate) }) } }
+      ? { date: { ...(startDate && { gte: startOfDayFromInput(startDate) }), ...(endDate && { lte: endOfDayFromInput(endDate) }) } }
       : {}),
   }
 
@@ -145,7 +146,7 @@ export const getSummary = async (user, { branchId, startDate, endDate } = {}) =>
     ...branchWhere(user, branchId),
     invoiceId: { not: null },   // ✅ FIX
     ...(startDate || endDate
-      ? { date: { ...(startDate && { gte: new Date(startDate) }), ...(endDate && { lte: new Date(endDate) }) } }
+      ? { date: { ...(startDate && { gte: startOfDayFromInput(startDate) }), ...(endDate && { lte: endOfDayFromInput(endDate) }) } }
       : {}),
   }
 
