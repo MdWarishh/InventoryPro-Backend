@@ -2,6 +2,7 @@
 //
 //   node scripts/stock-repair.js                  → DRY RUN: only shows what it would fix
 //   node scripts/stock-repair.js --apply          → makes the fixes, writes a log file
+//   node scripts/stock-repair.js --detail         → dry run + numbers for every product to check
 //   node scripts/stock-repair.js --rollback FILE  → undoes a run using its log file
 //
 // What it fixes:
@@ -148,22 +149,38 @@ for (const [key, d] of stockDelta) projectedStock.set(key, Math.max(0, (projecte
 
 // ── 3. Serial products: stock number vs AVAILABLE serials vs movements ──────
 const exp = new Map()
-const add = (productId, branchId, qty) => {
+const parts = new Map() // breakdown per product/branch, for the manual-review list
+const add = (productId, branchId, qty, field) => {
   if (!productId || !branchId) return
-  exp.set(k(productId, branchId), (exp.get(k(productId, branchId)) || 0) + qty)
+  const key = k(productId, branchId)
+  exp.set(key, (exp.get(key) || 0) + qty)
+  if (!parts.has(key)) parts.set(key, { in: 0, sold: 0, givenDealer: 0, dealerReturn: 0, boughtFromDealer: 0, transferIn: 0, transferOut: 0, damaged: 0, toPastStock: 0 })
+  parts.get(key)[field] += Math.abs(qty)
 }
-for (const si of plainStockIns) add(si.productId, si.branchId, si.quantity)
-for (const si of classifiedDealerRows) add(si.productId, si.branchId, si.kind === 'GIVEN' ? -si.quantity : si.quantity)
-for (const so of stockOuts) if (so.productId && !so.invoice?.dealerId) add(so.productId, so.branchId, -so.quantity)
+for (const si of plainStockIns) add(si.productId, si.branchId, si.quantity, 'in')
+for (const si of classifiedDealerRows) {
+  if (si.kind === 'GIVEN') add(si.productId, si.branchId, -si.quantity, 'givenDealer')
+  else if (si.kind === 'RETURN') add(si.productId, si.branchId, si.quantity, 'dealerReturn')
+  else add(si.productId, si.branchId, si.quantity, 'boughtFromDealer')
+}
+for (const so of stockOuts) if (so.productId && !so.invoice?.dealerId) add(so.productId, so.branchId, -so.quantity, 'sold')
 for (const t of transferItems) {
   if (t.transfer.status !== 'COMPLETED') continue
-  add(t.productId, t.transfer.fromBranchId, -t.quantity)
-  add(t.productId, t.transfer.toBranchId, t.quantity)
+  add(t.productId, t.transfer.fromBranchId, -t.quantity, 'transferOut')
+  add(t.productId, t.transfer.toBranchId, t.quantity, 'transferIn')
 }
 for (const s of projected) {
-  if (s.status === 'DAMAGED') add(s.productId, s.branchId, -1)
+  if (s.status === 'DAMAGED') add(s.productId, s.branchId, -1, 'damaged')
   const h = s.historicalStockId && histById.get(s.historicalStockId)
-  if (h && (s.stockInId || s.createdAt < h.createdAt)) add(s.productId, s.branchId, -1)
+  if (h && (s.stockInId || s.createdAt < h.createdAt)) add(s.productId, s.branchId, -1, 'toPastStock')
+}
+// serial status counts per product/branch (what the serial records say)
+const serialStatus = new Map()
+for (const s of projected) {
+  const key = k(s.productId, s.branchId)
+  if (!serialStatus.has(key)) serialStatus.set(key, {})
+  const o = serialStatus.get(key)
+  o[s.status] = (o[s.status] || 0) + 1
 }
 const avail = new Map()
 for (const s of projected) if (s.status === 'AVAILABLE') avail.set(k(s.productId, s.branchId), (avail.get(k(s.productId, s.branchId)) || 0) + 1)
@@ -179,7 +196,7 @@ for (const ps of productStocks) {
   const expected = exp.get(key) ?? 0
   const row = { product: p.name, sku: p.sku, branch: branchName.get(ps.branchId), stockShown: now, availableSerials: a, byMovements: expected }
   if (expected === a) stockSet.push({ productId: ps.productId, branchId: ps.branchId, after: a, ...row })
-  else manualReview.push({ ...row, why: 'Stock number, serial count and movements do not agree — check this product by hand' })
+  else manualReview.push({ ...row, movements: parts.get(key) || {}, serials: serialStatus.get(key) || {}, why: 'Stock number, serial count and movements do not agree — check this product by hand' })
 }
 
 // ── Report ──────────────────────────────────────────────────────────────────
@@ -189,8 +206,15 @@ for (const p of planSerial) console.log(`  ${p.serial.serialNumber}  [${productB
 console.log(`\n3. Serial products whose stock number will be corrected: ${stockSet.length}`)
 for (const r of stockSet) console.log(`  ${r.product} @ ${r.branch}: ${r.stockShown} → ${r.after}`)
 console.log(`\nNeeds a manual look (NOT changed): ${manualReview.length}`)
-for (const r of manualReview.slice(0, 60)) console.log(`  ${r.serialNumber ? r.serialNumber + '  ' : ''}${r.product ?? ''} @ ${r.branch ?? ''}: ${r.why}`)
-if (manualReview.length > 60) console.log(`  … ${manualReview.length - 60} more in the report file`)
+const DETAIL = args.includes('--detail')
+const fmtObj = (o) => Object.entries(o || {}).filter(([, v]) => v).map(([f, v]) => `${f}=${v}`).join(' ')
+for (const r of manualReview.slice(0, DETAIL ? 1000 : 60)) {
+  if (r.serialNumber || !DETAIL) { console.log(`  ${r.serialNumber ? r.serialNumber + '  ' : ''}${r.product ?? ''} @ ${r.branch ?? ''}: ${r.why}`); continue }
+  console.log(`  ${r.product} [${r.sku}] @ ${r.branch}: shown=${r.stockShown} availableSerials=${r.availableSerials} byMovements=${r.byMovements}`)
+  console.log(`      movements: ${fmtObj(r.movements) || 'none'}   serials: ${fmtObj(r.serials) || 'none'}`)
+}
+if (!DETAIL && manualReview.length) console.log('  (run with --detail to see the numbers for each product)')
+if (manualReview.length > (DETAIL ? 1000 : 60)) console.log(`  … more in the report file`)
 
 const stamp = new Date().toISOString().replace(/[:.]/g, '-')
 fs.writeFileSync(`stock-repair-plan-${stamp}.json`, JSON.stringify({ planSerial: planSerial.map(p => ({ serialId: p.serial.id, serialNumber: p.serial.serialNumber, set: p.data, reason: p.reason })), stockSet, manualReview }, null, 2))

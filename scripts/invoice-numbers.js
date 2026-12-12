@@ -38,11 +38,25 @@ for (const b of branches) {
   const missing = []
   for (let n = 1; n <= highest; n++) if (!usedSet.has(n)) missing.push(n)
 
+  const ranges = []
+  for (const n of used) {
+    const last = ranges[ranges.length - 1]
+    if (last && n === last[1] + 1) last[1] = n
+    else ranges.push([n, n])
+  }
+  const [allCount, recent] = await Promise.all([
+    prisma.invoice.count({ where: { branchId: b.id } }),
+    prisma.invoice.findMany({ where: { branchId: b.id }, orderBy: { createdAt: 'desc' }, take: 10, select: { invoiceNumber: true, createdAt: true, date: true } }),
+  ])
+
   console.log(`\n── ${b.name}`)
+  console.log(`   All invoices of this branch: ${allCount}   (other formats: ${allCount - used.length})`)
+  console.log(`   Numbers used (ranges): ${ranges.map(([a, c]) => a === c ? a : `${a}-${c}`).slice(-30).join(', ') || '—'}`)
+  console.log(`   Last 10 invoices created: ${recent.map(r => `${r.invoiceNumber} (${r.createdAt.toISOString().slice(0, 10)})`).join(', ')}`)
   console.log(`   Format: ${head}NNN   (${monthly ? 'restarts every month' : 'never restarts'})`)
   console.log(`   Invoices with this format: ${used.length}   last number used: ${highest || '—'}`)
   console.log(`   Counter now: ${counter?.lastNumber ?? 0}  → next invoice would be ${head}${String((counter?.lastNumber ?? 0) + 1).padStart(3, '0')}`)
-  if (missing.length) console.log(`   Missing numbers (deleted / failed invoices): ${missing.slice(0, 50).join(', ')}${missing.length > 50 ? ' …' : ''}`)
+  if (missing.length && missing.length <= 100) console.log(`   Missing numbers (deleted / failed invoices): ${missing.join(', ')}`)
 
   if ((counter?.lastNumber ?? 0) !== highest) {
     console.log(`   ⚠ Counter is ${counter?.lastNumber ?? 0} but last used is ${highest}.`)
