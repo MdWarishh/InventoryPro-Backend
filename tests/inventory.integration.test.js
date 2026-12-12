@@ -978,6 +978,66 @@ test('bulk stock upload: serial count must match, existing serial rejected, stoc
   assert.equal(await prisma.serialNumber.count({ where: { productId: p.id, status: 'AVAILABLE' } }), 3, 'stock = serials')
 })
 
+test('one month of mixed use: every count still matches the serials on the shelf', async () => {
+  const XLSX = await import('xlsx')
+  const bulk = await import('../src/modules/bulk-upload/bulk.service.js')
+  const serialSvc = await import('../src/modules/serial-numbers/serial.service.js')
+  const b1 = await prisma.branch.create({ data: { name: 'Month Main', code: 'MM' } })
+  const b2 = await prisma.branch.create({ data: { name: 'Month Two', code: 'M2' } })
+  const admin = await prisma.user.create({ data: { name: 'adminMM', email: 'adminMM@t.local', password: 'x', role: 'BRANCH_ADMIN', branchId: b1.id }, include: { permissions: true } })
+  const P = await products.createProduct({ name: 'Month Aid', sku: sku(), hasSerialNumbers: true }, admin)
+  const Q = await products.createProduct({ name: 'Month Battery', sku: sku(), hasSerialNumbers: false }, admin)
+  const serials = Array.from({ length: 10 }, (_, i) => `MM-${i + 1}`)
+  await stock.stockIn({ productId: P.id, branchId: b1.id, quantity: 10, purchasePrice: 20000, mrp: 40000, serialNumbers: serials }, admin)
+  await stock.stockIn({ productId: Q.id, branchId: b1.id, quantity: 20, purchasePrice: 50, mrp: 100 }, admin)
+  const sn = async (x) => (await prisma.serialNumber.findFirst({ where: { productId: P.id, serialNumber: x } })).id
+  const sell = (serial, extra = {}) => sn(serial).then(id => invoices.createInvoice({ branchId: b1.id, customerName: 'Pt', ...extra,
+    items: [{ productId: P.id, quantity: 1, sellingPrice: 30000, serialNumberIds: [id] }, { productId: Q.id, quantity: 2, sellingPrice: 80 }] }, admin))
+
+  const inv1 = await sell('MM-1')
+  const inv2 = await sell('MM-2', { customerGST: '06ABCDE1234F1Z5' })
+  await sell('MM-3')
+  // edit: wrong serial picked on invoice 1 → corrected to MM-4
+  await invoices.updateInvoice(inv1.id, { customerName: 'Pt', items: [
+    { productId: P.id, quantity: 1, sellingPrice: 30000, serialNumberIds: [await sn('MM-4')] }, { productId: Q.id, quantity: 2, sellingPrice: 80 }] }, admin)
+  await invoices.deleteInvoice(inv2.id, admin)                         // MM-2 and 2 batteries come back
+  // dealer: give 2, dealer bills 1, returns 1
+  const d = (await prisma.dealer.create({ data: { name: 'Month Dealer', branchId: b1.id } })).id
+  await dealers.createDealerStockIn(d, { productId: P.id, branchId: b1.id, quantity: 2, costPrice: 20000, serialNumberIds: [await sn('MM-5'), await sn('MM-6')] }, admin.id)
+  await invoices.createInvoice({ branchId: b1.id, customerName: 'Dealer Pt', dealerId: d,
+    items: [{ productId: P.id, quantity: 1, sellingPrice: 32000, serialNumberIds: [await sn('MM-5')] }] }, admin)
+  await dealers.createDealerSalesReturn(d, { productId: P.id, branchId: b1.id, quantity: 1, serialNumberIds: [await sn('MM-6')] }, admin.id, admin)
+  await serialSvc.markSerialDamaged(await sn('MM-7'), admin)
+  await stock.transferStock({ fromBranchId: b1.id, toBranchId: b2.id, items: [{ productId: P.id, quantity: 1, serialNumberIds: [await sn('MM-8')] }] }, ctx.superAdmin)
+  // bulk upload: new serials go in; re-uploading an existing one is refused
+  const wb = XLSX.utils.book_new()
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet([
+    { sku: P.sku, branchName: 'Month Main', quantity: 2, purchasePrice: 20000, serialNumbers: 'MM-11,MM-12' },
+    { sku: P.sku, branchName: 'Month Main', quantity: 1, purchasePrice: 20000, serialNumbers: 'MM-3' }]), 'S')
+  const r = await bulk.bulkUploadStockIn(XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }), admin)
+  assert.equal(r.success, 1); assert.equal(r.failed, 1)
+  // typing the product name instead of picking it is refused
+  await expectReject(invoices.createInvoice({ branchId: b1.id, customerName: 'X', items: [{ productName: 'month aid', quantity: 1, sellingPrice: 1 }] }, admin), /from the product list/)
+
+  const avail = async (b) => prisma.serialNumber.count({ where: { productId: P.id, branchId: b, status: 'AVAILABLE' } })
+  // 10 in − sold(MM-4, MM-3) − dealer sold(MM-5) − damaged(MM-7) − moved(MM-8) + bulk 2 = 7
+  assert.equal(await qty(P.id, b1.id), 7)
+  assert.equal(await avail(b1.id), 7, 'branch 1 stock = serials on its shelf')
+  assert.equal(await qty(P.id, b2.id), 1)
+  assert.equal(await avail(b2.id), 1, 'branch 2 stock = serials on its shelf')
+  assert.equal(await qty(Q.id, b1.id), 20 - 2 * 2, 'two live invoices × 2 batteries')
+  const st = (x) => prisma.serialNumber.findFirst({ where: { productId: P.id, serialNumber: x } }).then(v => v.status)
+  assert.deepEqual(await Promise.all(['MM-1', 'MM-2', 'MM-3', 'MM-4', 'MM-5', 'MM-6', 'MM-7'].map(st)),
+    ['AVAILABLE', 'AVAILABLE', 'SOLD', 'SOLD', 'SOLD', 'AVAILABLE', 'DAMAGED'])
+  // money: dashboard sales and profit agree with the invoices that are left
+  const dash = await reports.getDashboardStats(admin, b1.id)
+  assert.equal(dash.monthSales.count, 3)
+  assert.equal(dash.monthProfit, (30160 - 20100) * 2 + (32000 - 20000), 'sales − purchase cost of exactly the units sold')
+  assert.equal(dash.profitCostMissing.month, 0)
+  const rep = await stock.getCurrentStock(admin, { branchId: b1.id })
+  assert.equal(rep.find(x => x.productId === P.id).currentStock, 7, 'Stock page shows the same number')
+})
+
 // ── Final invariant — no negative stock anywhere ─────────────────────────────
 test('invariant: no ProductStock row is negative', async () => {
   assert.equal(await prisma.productStock.count({ where: { currentStock: { lt: 0 } } }), 0)
