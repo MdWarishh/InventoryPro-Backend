@@ -4,6 +4,7 @@
 //
 //   node scripts/fix-sold-stock.js                  → DRY RUN: lists every case with its invoice number
 //   node scripts/fix-sold-stock.js --apply          → fixes the cases listed under "WILL FIX"
+//   node scripts/fix-sold-stock.js --serial "INV-808=2630N3K3C"  → tell which serial was sold on a bill
 //   node scripts/fix-sold-stock.js --rollback FILE  → undoes an --apply run
 //
 // Cases it finds:
@@ -79,13 +80,25 @@ for (const s of serials) if (s.status === 'AVAILABLE') {
   availSerials.get(key).push(s)
 }
 const usedSerialIds = new Set()
+// A serial record can hold a pair ("2630N3K3C / 2630N3K3A"): any part written counts.
+const serialParts = (sn) => String(sn).toUpperCase().split(/[\/,|]+/).map(x => x.trim()).filter(x => x.length >= 4)
+const esc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 const serialsWritten = (productId, branchId, text) => {
   const t = String(text || '').toUpperCase()
   return (availSerials.get(k(productId, branchId)) || []).filter(s =>
-    s.serialNumber.length >= 4 && !usedSerialIds.has(s.id) &&
-    new RegExp(`(^|[^A-Z0-9])${s.serialNumber.toUpperCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}([^A-Z0-9]|$)`).test(t))
+    !usedSerialIds.has(s.id) &&
+    serialParts(s.serialNumber).some(part => new RegExp(`(^|[^A-Z0-9])${esc(part)}([^A-Z0-9]|$)`).test(t)))
 }
-const lineText = (so) => [so.productName, so.description, so.notes, ...(so.manualSerialNumbers || [])].join(' ')
+// --serial "INV-808=2630N3K3C,INV-806=XYZ" : which serial was sold on that invoice
+const serialArgIdx = args.indexOf('--serial')
+const givenSerial = new Map()
+if (serialArgIdx !== -1) for (const part of (args[serialArgIdx + 1] || '').split(',').map(x => x.trim()).filter(Boolean)) {
+  const [inv, sn] = part.split('=').map(x => x?.trim())
+  if (!inv || !sn) { console.error(`--serial: cannot read "${part}" (use INV-808=SERIAL)`); process.exit(1) }
+  givenSerial.set(inv.toUpperCase(), `${givenSerial.get(inv.toUpperCase()) || ''} ${sn}`)
+}
+const lineTextWithGiven = (so) => [so.productName, so.description, so.notes, ...(so.manualSerialNumbers || []), givenSerial.get(String(so.invoice.invoiceNumber).toUpperCase()) || ''].join(' ')
+const lineText = (so) => lineTextWithGiven(so)
 
 const fixes = []    // { case, invoice, line, productId, branchId, qty, linkLine, serials[] , label }
 const manual = []
@@ -109,6 +122,7 @@ for (const so of stockOuts) {
     const q = takeStock(p.id, so.branchId, so.quantity)
     if (q === 0 && !sns.length) continue // not in stock any more → nothing to fix
     sns.forEach(s => usedSerialIds.add(s.id))
+    if (p.hasSerialNumbers && sns.length < q) manual.push({ invoice: inv, line: p.name, why: `serial number not written on the invoice — after checking the bill, add --serial "${inv}=SERIAL" so that serial is marked sold too (available: ${(availSerials.get(k(p.id, so.branchId)) || []).map(x => x.serialNumber).join(', ') || 'none'})` })
     fixes.push({ case: 'A free-text line = product', invoice: inv, customer: so.invoice.customerName, stockOutId: so.id, linkProductId: p.id, productId: p.id, branchId: so.branchId, qty: q, serials: sns, label: p.name })
     if (q < so.quantity) manual.push({ invoice: inv, line: p.name, why: `sold ${so.quantity}, only ${q} was still in stock` })
   } else {

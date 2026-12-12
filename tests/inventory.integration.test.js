@@ -852,6 +852,43 @@ test('fix-sold-stock script: free-text sale and over-billed dealer leave stock; 
   assert.equal((await prisma.stockOut.findFirst({ where: { invoiceId: inv.id } })).productId, null)
 })
 
+test('repair: --sync-to-serials, --set, --skip and fix-sold --serial with paired serials', async () => {
+  const { execFileSync } = await import('node:child_process')
+  const fs = await import('node:fs'); const os = await import('node:os'); const path = await import('node:path')
+  const b = await prisma.branch.create({ data: { name: 'Sync Branch', code: 'SY' } })
+  const admin = await prisma.user.create({ data: { name: 'adminSY', email: 'adminSY@t.local', password: 'x', role: 'BRANCH_ADMIN', branchId: b.id }, include: { permissions: true } })
+  const mk = async (name, sns) => {
+    const p = await products.createProduct({ name, sku: sku(), hasSerialNumbers: true }, admin)
+    await stock.stockIn({ productId: p.id, branchId: b.id, quantity: sns.length, purchasePrice: 100, serialNumbers: sns }, admin)
+    return p
+  }
+  const pa = await mk('Sync A', ['SA1 / SA1L', 'SA2 / SA2L'])
+  const pb = await mk('Sync B', ['SB1'])
+  const pc = await products.createProduct({ name: 'Sync Charger', sku: sku(), hasSerialNumbers: true }, admin)
+  // old data: sold units still counted
+  await prisma.productStock.update({ where: { productId_branchId: { productId: pa.id, branchId: b.id } }, data: { currentStock: 4 } })
+  await prisma.productStock.update({ where: { productId_branchId: { productId: pb.id, branchId: b.id } }, data: { currentStock: 3 } })
+  await prisma.productStock.update({ where: { productId_branchId: { productId: pc.id, branchId: b.id } }, data: { currentStock: 2 } })
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sync-'))
+  const run = (file, ...a) => execFileSync('node', [path.resolve('scripts/' + file), ...a], { cwd: dir, env: process.env, encoding: 'utf8' })
+
+  const dry = run('stock-repair.js', '--sync-to-serials')
+  assert.match(dry, /SA1 \/ SA1L/)
+  assert.equal(await qty(pa.id, b.id), 4, 'dry run')
+  run('stock-repair.js', '--sync-to-serials', '--skip', pb.sku, '--set', `${pc.sku}=1`, '--apply')
+  assert.equal(await qty(pa.id, b.id), 2, 'synced to available serials')
+  assert.equal(await qty(pb.id, b.id), 3, 'skipped product untouched')
+  assert.equal(await qty(pc.id, b.id), 1, 'hand-counted product set')
+
+  // free-text bill of Sync A, serial told by hand (one half of the pair)
+  const inv = await invoices.createInvoice({ branchId: b.id, customerName: 'C', items: [{ productName: 'Sync A', quantity: 1, sellingPrice: 150 }] }, admin)
+  assert.match(run('fix-sold-stock.js'), /--serial/)
+  run('fix-sold-stock.js', '--serial', `${inv.invoiceNumber}=SA2L`, '--apply')
+  assert.equal(await qty(pa.id, b.id), 1)
+  assert.equal((await prisma.serialNumber.findFirst({ where: { productId: pa.id, serialNumber: 'SA2 / SA2L' } })).status, 'SOLD')
+  assert.equal((await prisma.serialNumber.findFirst({ where: { productId: pa.id, serialNumber: 'SA1 / SA1L' } })).status, 'AVAILABLE')
+})
+
 // ── Final invariant — no negative stock anywhere ─────────────────────────────
 test('invariant: no ProductStock row is negative', async () => {
   assert.equal(await prisma.productStock.count({ where: { currentStock: { lt: 0 } } }), 0)

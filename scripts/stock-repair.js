@@ -17,6 +17,18 @@
 //     transfers) agree with the serial count → stock number set to that count.
 //     (Only when both independent sources agree; everything else is listed for
 //     manual checking.)
+//  4. --sync-to-serials: for serial-tracked products whose stock number is HIGHER
+//     than the serial numbers still AVAILABLE (sold units still counted), the stock
+//     number is set to the available-serial count. The serials are printed so the
+//     shelf can be checked first. --skip SKU1,SKU2 leaves products out.
+//  5. --set "SKU=N,SKU=N" sets the stock of products you counted by hand
+//     (add @Branch Name after the SKU if the product is in more than one branch).
+//
+//     --sold-out-only: only products whose every serial is sold / with a dealer
+//     (stock becomes 0); products with serials left are listed for a shelf check.
+//
+//   e.g. node scripts/stock-repair.js --sync-to-serials            (dry run)
+//        node scripts/stock-repair.js --sync-to-serials --apply
 import fs from 'node:fs'
 import prisma from '../src/config/db.js'
 import { loadClassifiedDealerStockIns } from '../src/modules/dealers/dealerInventory.js'
@@ -185,6 +197,18 @@ for (const s of projected) {
 const avail = new Map()
 for (const s of projected) if (s.status === 'AVAILABLE') avail.set(k(s.productId, s.branchId), (avail.get(k(s.productId, s.branchId)) || 0) + 1)
 
+const SOLD_OUT_ONLY = args.includes('--sold-out-only')
+const SYNC = args.includes('--sync-to-serials') || SOLD_OUT_ONLY
+const argVal = (name) => { const i = args.indexOf(name); return i !== -1 ? (args[i + 1] || '') : '' }
+const skip = new Set(argVal('--skip').split(',').map(x => x.trim().toUpperCase()).filter(Boolean))
+const hasSerialRows = new Set(projected.map(s => k(s.productId, s.branchId)))
+const availList = new Map()
+for (const s of projected) if (s.status === 'AVAILABLE') {
+  const key = k(s.productId, s.branchId)
+  if (!availList.has(key)) availList.set(key, [])
+  availList.get(key).push(s.serialNumber)
+}
+
 const stockSet = [] // { productId, branchId, before, after }
 for (const ps of productStocks) {
   const p = productById.get(ps.productId)
@@ -195,8 +219,31 @@ for (const ps of productStocks) {
   if (now === a) continue
   const expected = exp.get(key) ?? 0
   const row = { product: p.name, sku: p.sku, branch: branchName.get(ps.branchId), stockShown: now, availableSerials: a, byMovements: expected }
-  if (expected === a) stockSet.push({ productId: ps.productId, branchId: ps.branchId, after: a, ...row })
+  if (skip.has(String(p.sku).trim().toUpperCase())) { manualReview.push({ ...row, why: 'skipped (--skip)' }); continue }
+  if (!hasSerialRows.has(key)) { manualReview.push({ ...row, why: 'no serial numbers recorded at all — count it on the shelf and use --set' }); continue }
+  if (expected === a) stockSet.push({ productId: ps.productId, branchId: ps.branchId, after: a, serialsLeft: availList.get(key) || [], ...row })
+  else if (SYNC && now > a && (!SOLD_OUT_ONLY || a === 0)) stockSet.push({ productId: ps.productId, branchId: ps.branchId, after: a, sync: true, serialsLeft: availList.get(key) || [], ...row })
   else manualReview.push({ ...row, movements: parts.get(key) || {}, serials: serialStatus.get(key) || {}, why: 'Stock number, serial count and movements do not agree — check this product by hand' })
+}
+
+// ── 5. Hand-counted stock (--set) ───────────────────────────────────────────
+const setArg = argVal('--set')
+if (setArg) {
+  for (const part of setArg.split(',').map(x => x.trim()).filter(Boolean)) {
+    const m = part.match(/^(.+?)(?:@(.+))?=(\d+)$/)
+    if (!m) { console.error(`--set: cannot read "${part}" (use SKU=N or SKU@Branch=N)`); process.exit(1) }
+    const [, skuIn, branchIn, n] = m
+    const prods = products.filter(p => String(p.sku).trim().toUpperCase() === skuIn.trim().toUpperCase())
+    if (prods.length !== 1) { console.error(`--set: SKU "${skuIn}" matches ${prods.length} products`); process.exit(1) }
+    let rows = productStocks.filter(ps => ps.productId === prods[0].id)
+    if (branchIn) rows = rows.filter(ps => norm(branchName.get(ps.branchId)) === norm(branchIn))
+    else if (rows.length > 1) rows = rows.filter(ps => (projectedStock.get(k(ps.productId, ps.branchId)) ?? 0) !== 0)
+    if (rows.length !== 1) { console.error(`--set: "${part}" — say which branch, e.g. ${skuIn}@Delhi Branch=${n}`); process.exit(1) }
+    const ps = rows[0], key = k(ps.productId, ps.branchId)
+    for (let i = stockSet.length - 1; i >= 0; i--) if (k(stockSet[i].productId, stockSet[i].branchId) === key) stockSet.splice(i, 1)
+    for (let i = manualReview.length - 1; i >= 0; i--) if (manualReview[i].sku === prods[0].sku && manualReview[i].branch === branchName.get(ps.branchId)) manualReview.splice(i, 1)
+    stockSet.push({ productId: ps.productId, branchId: ps.branchId, after: Number(n), product: prods[0].name, sku: prods[0].sku, branch: branchName.get(ps.branchId), stockShown: projectedStock.get(key) ?? 0, byHand: true })
+  }
 }
 
 // ── Report ──────────────────────────────────────────────────────────────────
@@ -204,16 +251,21 @@ console.log(APPLY ? '==== STOCK REPAIR — APPLYING ====' : '==== STOCK REPAIR �
 console.log(`\n1/2. Serials to move out of branch stock: ${planSerial.length}`)
 for (const p of planSerial) console.log(`  ${p.serial.serialNumber}  [${productById.get(p.serial.productId)?.name} @ ${branchName.get(p.serial.branchId)}]  → ${p.data.status}   (${p.reason})`)
 console.log(`\n3. Serial products whose stock number will be corrected: ${stockSet.length}`)
-for (const r of stockSet) console.log(`  ${r.product} @ ${r.branch}: ${r.stockShown} → ${r.after}`)
+for (const r of stockSet) {
+  console.log(`  ${r.product} [${r.sku}] @ ${r.branch}: ${r.stockShown} → ${r.after}${r.byHand ? '   (counted by hand, --set)' : r.sync ? '   (= serials still available)' : ''}`)
+  if (r.serialsLeft) console.log(`      serials on shelf: ${r.serialsLeft.join(', ') || 'none — every serial of this product is sold / with a dealer'}`)
+}
 console.log(`\nNeeds a manual look (NOT changed): ${manualReview.length}`)
 const DETAIL = args.includes('--detail')
 const fmtObj = (o) => Object.entries(o || {}).filter(([, v]) => v).map(([f, v]) => `${f}=${v}`).join(' ')
 for (const r of manualReview.slice(0, DETAIL ? 1000 : 60)) {
   if (r.serialNumber || !DETAIL) { console.log(`  ${r.serialNumber ? r.serialNumber + '  ' : ''}${r.product ?? ''} @ ${r.branch ?? ''}: ${r.why}`); continue }
-  console.log(`  ${r.product} [${r.sku}] @ ${r.branch}: shown=${r.stockShown} availableSerials=${r.availableSerials} byMovements=${r.byMovements}`)
+  console.log(`  ${r.product} [${r.sku}] @ ${r.branch}: shown=${r.stockShown} availableSerials=${r.availableSerials ?? '—'} byMovements=${r.byMovements ?? '—'}   ${r.why.startsWith('Stock number') ? '' : r.why}`)
   console.log(`      movements: ${fmtObj(r.movements) || 'none'}   serials: ${fmtObj(r.serials) || 'none'}`)
 }
 if (!DETAIL && manualReview.length) console.log('  (run with --detail to see the numbers for each product)')
+if (!SYNC && manualReview.some(r => r.availableSerials !== undefined && r.stockShown > r.availableSerials && !r.serialNumber))
+  console.log('  Tip: --sync-to-serials sets these to the serial numbers still available (dry run first).')
 if (manualReview.length > (DETAIL ? 1000 : 60)) console.log(`  … more in the report file`)
 
 const stamp = new Date().toISOString().replace(/[:.]/g, '-')
