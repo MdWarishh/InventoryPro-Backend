@@ -454,6 +454,10 @@ model Invoice {
   dealerSerials   SerialNumber[] @relation("DealerSerialInvoice")
   labelId       String?
   label         Label?     @relation(fields: [labelId], references: [id])
+  // Place of supply for this invoice (GST state + code). NULL = use the branch
+  // default from Invoice Settings.
+  placeOfSupply     String?
+  placeOfSupplyCode String?
 
   @@unique([invoiceNumber, branchId])
   @@map("invoices")

@@ -445,6 +445,24 @@ test('invoice line order is persisted and returned in order', async () => {
   assert.deepEqual(re.stockOuts.map(s => s.productId), [y.id, z.id, x.id])
 })
 
+test('place of supply: saved per invoice from the GST state code, kept on edit, can be cleared', async () => {
+  const p = await products.createProduct({ name: 'PosItem', sku: sku(), hasSerialNumbers: false }, ctx.adminA)
+  await stock.stockIn({ productId: p.id, branchId: ctx.branchA.id, quantity: 5, purchasePrice: 1 }, ctx.adminA)
+  const items = [{ productId: p.id, quantity: 1, sellingPrice: 1 }]
+  await expectReject(invoices.createInvoice({ branchId: ctx.branchA.id, customerName: 'P', items, placeOfSupplyCode: '99' }, ctx.adminA), /not a valid GST state code/)
+  const inv = await invoices.createInvoice({ branchId: ctx.branchA.id, customerName: 'P', items, placeOfSupplyCode: '9' }, ctx.adminA)
+  assert.equal(inv.placeOfSupply, 'Uttar Pradesh'); assert.equal(inv.placeOfSupplyCode, '09')
+  let re = await invoices.updateInvoice(inv.id, { customerName: 'P', items }, ctx.adminA)
+  assert.equal(re.placeOfSupplyCode, '09', 'not sent on edit → kept')
+  re = await invoices.updateInvoice(inv.id, { customerName: 'P', items, placeOfSupplyCode: '07' }, ctx.adminA)
+  assert.equal(re.placeOfSupply, 'Delhi')
+  re = await invoices.updateInvoice(inv.id, { customerName: 'P', items, placeOfSupplyCode: '' }, ctx.adminA)
+  assert.equal(re.placeOfSupply, null)
+  const plain = await invoices.createInvoice({ branchId: ctx.branchA.id, customerName: 'P', items }, ctx.adminA)
+  assert.equal(plain.placeOfSupply, null)
+  assert.equal(await qty(p.id, ctx.branchA.id), 3)
+})
+
 test('branch transfer: conserves stock, moves serials, rolls back atomically', async () => {
   const p = await products.createProduct({ name: 'XferPlain', sku: sku(), hasSerialNumbers: false }, ctx.superAdmin)
   const s = await products.createProduct({ name: 'XferSerial', sku: sku(), hasSerialNumbers: true }, ctx.superAdmin)

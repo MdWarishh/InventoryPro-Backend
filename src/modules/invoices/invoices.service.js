@@ -6,6 +6,7 @@ import {
   endOfMonthDate, dateOnly, startOfDayFromInput, endOfDayFromInput, STOCK_OUT_LINE_ORDER,
 } from '../../utils/stockLedger.js'
 import { getDealerProductBalance } from '../dealers/dealerInventory.js'
+import { resolvePlaceOfSupply } from '../../utils/gstStates.js'
 import { notifyInventoryChanged } from '../../sse/sse.manager.js'
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -114,6 +115,7 @@ export const createInvoice = async (data, user) => {
   } = data
 
   assertBranchAccess(user, branchId)
+  const placeOfSupply = resolvePlaceOfSupply(data.placeOfSupplyCode)
 
   // Idempotency — a retried submit with the same key returns the original invoice
   // instead of creating a second one (and deducting stock twice).
@@ -165,6 +167,7 @@ export const createInvoice = async (data, user) => {
           ...(clientRequestId && { clientRequestId }),
           ...(dealerId && { dealerId }),
           ...(labelId && { labelId }),
+          ...(placeOfSupply?.placeOfSupplyCode && placeOfSupply),
         },
       })
 
@@ -643,6 +646,7 @@ export const updateInvoice = async (id, data, user) => {
   } = data
 
   const branchId = existing.branchId
+  const placeOfSupply = resolvePlaceOfSupply(data.placeOfSupplyCode)
   const dealerId = data.dealerId !== undefined ? (data.dealerId || null) : (existing.dealerId || null)
   const labelId  = data.labelId !== undefined ? (data.labelId || null) : (existing.labelId || null)
 
@@ -707,6 +711,7 @@ export const updateInvoice = async (id, data, user) => {
         dueDate: resolvedDueDate,
         dealerId,
         labelId,
+        ...(placeOfSupply || {}),
       },
     })
 
