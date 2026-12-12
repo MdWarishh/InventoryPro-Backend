@@ -815,6 +815,43 @@ test('repair script: dry run changes nothing; apply fixes a stuck past-stock ser
   run('--apply') // leave it repaired
 })
 
+test('fix-sold-stock script: free-text sale and over-billed dealer leave stock; rollback restores', async () => {
+  const { execFileSync } = await import('node:child_process')
+  const fs = await import('node:fs'); const os = await import('node:os'); const path = await import('node:path')
+  const b = await prisma.branch.create({ data: { name: 'Sold Branch', code: 'SB' } })
+  const admin = await prisma.user.create({ data: { name: 'adminSB', email: 'adminSB@t.local', password: 'x', role: 'BRANCH_ADMIN', branchId: b.id }, include: { permissions: true } })
+  const p = await products.createProduct({ name: 'Orion C&G RIC 75', sku: sku(), hasSerialNumbers: true }, admin)
+  await stock.stockIn({ productId: p.id, branchId: b.id, quantity: 3, purchasePrice: 50000, serialNumbers: ['OR75-111', 'OR75-222', 'OR75-333'] }, admin)
+  // 1) sold as a typed (free-text) line with the serial in the description → stock untouched (old data)
+  const inv = await invoices.createInvoice({ branchId: b.id, customerName: 'Walk-in', items: [{ productName: 'orion c&g ric 75', description: 'Right ear, SN OR75-111', quantity: 1, sellingPrice: 60000 }] }, admin)
+  assert.equal(await qty(p.id, b.id), 3)
+  // 2) dealer billed a unit he was never given (old versions had no balance check)
+  const dl = await prisma.dealer.create({ data: { name: 'Over Dealer', branchId: b.id } })
+  const dinv = await prisma.invoice.create({ data: { invoiceNumber: 'OLD-' + sku(), branchId: b.id, dealerId: dl.id, subtotal: 1, gstAmount: 0, totalAmount: 1, createdBy: admin.id } })
+  await prisma.stockOut.create({ data: { productId: p.id, branchId: b.id, quantity: 1, sellingPrice: 1, invoiceId: dinv.id, description: 'OR75-222', createdBy: admin.id } })
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sold-'))
+  const script = path.resolve('scripts/fix-sold-stock.js')
+  const run = (...a) => execFileSync('node', [script, ...a], { cwd: dir, env: process.env, encoding: 'utf8' })
+  const dry = run()
+  assert.match(dry, new RegExp(inv.invoiceNumber)); assert.match(dry, new RegExp(dinv.invoiceNumber))
+  assert.equal(await qty(p.id, b.id), 3, 'dry run changes nothing')
+  run('--apply')
+  assert.equal(await qty(p.id, b.id), 1, 'both sold units left stock')
+  const st = async (sn) => (await prisma.serialNumber.findFirst({ where: { productId: p.id, serialNumber: sn } })).status
+  assert.equal(await st('OR75-111'), 'SOLD'); assert.equal(await st('OR75-222'), 'SOLD'); assert.equal(await st('OR75-333'), 'AVAILABLE')
+  const line = await prisma.stockOut.findFirst({ where: { invoiceId: inv.id } })
+  assert.equal(line.productId, p.id, 'typed line now linked to the product')
+  // deleting the fixed invoice now returns the unit exactly once
+  run('--apply')
+  assert.equal(await qty(p.id, b.id), 1, 'second apply changes nothing')
+  const log = fs.readdirSync(dir).filter(f => f.startsWith('fix-sold-stock-log-')).sort()[0]
+  run('--rollback', path.join(dir, log))
+  assert.equal(await qty(p.id, b.id), 3)
+  assert.equal(await st('OR75-111'), 'AVAILABLE')
+  assert.equal((await prisma.stockOut.findFirst({ where: { invoiceId: inv.id } })).productId, null)
+})
+
 // ── Final invariant — no negative stock anywhere ─────────────────────────────
 test('invariant: no ProductStock row is negative', async () => {
   assert.equal(await prisma.productStock.count({ where: { currentStock: { lt: 0 } } }), 0)
