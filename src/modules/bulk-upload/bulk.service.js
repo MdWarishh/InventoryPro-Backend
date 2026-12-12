@@ -131,8 +131,30 @@ export const bulkUploadStockIn = async (buffer, user) => {
       const serialNumbers = row.serialNumbers
         ? String(row.serialNumbers).split(',').map(s => s.trim()).filter(Boolean)
         : []
+      const qty = Number(quantity)
+      if (!Number.isInteger(qty) || qty <= 0) throw new Error('quantity must be a positive whole number')
+      // Stock and serial numbers must stay in step: a serial product needs one
+      // serial per unit, and a serial that already exists is an error (it used
+      // to be skipped silently while the stock was still added).
+      if (product.hasSerialNumbers && serialNumbers.length !== qty) {
+        throw new Error(`this product needs ${qty} serial number(s), got ${serialNumbers.length}`)
+      }
+      if (serialNumbers.length && serialNumbers.length !== qty) {
+        throw new Error(`${serialNumbers.length} serial number(s) given for quantity ${qty}`)
+      }
+      if (new Set(serialNumbers.map(s => s.toUpperCase())).size !== serialNumbers.length) {
+        throw new Error('the same serial number is repeated in this row')
+      }
+      if (serialNumbers.length) {
+        const existing = await prisma.serialNumber.findMany({
+          where: { productId: product.id, serialNumber: { in: serialNumbers, mode: 'insensitive' } },
+          select: { serialNumber: true },
+        })
+        if (existing.length) throw new Error(`serial number already in the system: ${existing.map(s => s.serialNumber).join(', ')}`)
+      }
 
-      const stockIn = await prisma.stockIn.create({
+      await prisma.$transaction(async (tx) => {
+      const stockIn = await tx.stockIn.create({
         data: {
           productId: product.id,
           branchId: branch.id,
@@ -147,7 +169,7 @@ export const bulkUploadStockIn = async (buffer, user) => {
       })
 
       if (serialNumbers.length) {
-        await prisma.serialNumber.createMany({
+        await tx.serialNumber.createMany({
           data: serialNumbers.map(sn => ({
             serialNumber: sn,
             productId: product.id,
@@ -155,14 +177,14 @@ export const bulkUploadStockIn = async (buffer, user) => {
             status: 'AVAILABLE',
             stockInId: stockIn.id,
           })),
-          skipDuplicates: true,
         })
       }
 
-      await prisma.productStock.upsert({
+      await tx.productStock.upsert({
         where: { productId_branchId: { productId: product.id, branchId: branch.id } },
-        update: { currentStock: { increment: Number(quantity) } },
-        create: { productId: product.id, branchId: branch.id, currentStock: Number(quantity) },
+        update: { currentStock: { increment: qty } },
+        create: { productId: product.id, branchId: branch.id, currentStock: qty },
+      })
       })
 
       results.success++

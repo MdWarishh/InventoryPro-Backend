@@ -823,7 +823,12 @@ test('fix-sold-stock script: free-text sale and over-billed dealer leave stock; 
   const p = await products.createProduct({ name: 'Orion C&G RIC 75', sku: sku(), hasSerialNumbers: true }, admin)
   await stock.stockIn({ productId: p.id, branchId: b.id, quantity: 3, purchasePrice: 50000, serialNumbers: ['OR75-111', 'OR75-222', 'OR75-333'] }, admin)
   // 1) sold as a typed (free-text) line with the serial in the description → stock untouched (old data)
-  const inv = await invoices.createInvoice({ branchId: b.id, customerName: 'Walk-in', items: [{ productName: 'orion c&g ric 75', description: 'Right ear, SN OR75-111', quantity: 1, sellingPrice: 60000 }] }, admin)
+  // the app now refuses a typed line with a product's name …
+  await expectReject(invoices.createInvoice({ branchId: b.id, customerName: 'Walk-in', items: [{ productName: 'orion c&g ric 75', quantity: 1, sellingPrice: 60000 }] }, admin), /Select "Orion C&G RIC 75" from the product list/)
+  assert.equal(await prisma.invoice.count({ where: { branchId: b.id } }), 0, 'nothing saved')
+  // … but old data has such lines: insert one as older versions saved it
+  const inv = await prisma.invoice.create({ data: { invoiceNumber: 'OLDT-' + sku(), branchId: b.id, customerName: 'Walk-in', subtotal: 60000, gstAmount: 0, totalAmount: 60000, createdBy: admin.id } })
+  await prisma.stockOut.create({ data: { productName: 'orion c&g ric 75', description: 'Right ear, SN OR75-111', branchId: b.id, quantity: 1, sellingPrice: 60000, invoiceId: inv.id, createdBy: admin.id } })
   assert.equal(await qty(p.id, b.id), 3)
   // 2) dealer billed a unit he was never given (old versions had no balance check)
   const dl = await prisma.dealer.create({ data: { name: 'Over Dealer', branchId: b.id } })
@@ -881,12 +886,32 @@ test('repair: --sync-to-serials, --set, --skip and fix-sold --serial with paired
   assert.equal(await qty(pc.id, b.id), 1, 'hand-counted product set')
 
   // free-text bill of Sync A, serial told by hand (one half of the pair)
-  const inv = await invoices.createInvoice({ branchId: b.id, customerName: 'C', items: [{ productName: 'Sync A', quantity: 1, sellingPrice: 150 }] }, admin)
+  const inv = await prisma.invoice.create({ data: { invoiceNumber: 'OLDS-' + sku(), branchId: b.id, customerName: 'C', subtotal: 150, gstAmount: 0, totalAmount: 150, createdBy: admin.id } })
+  await prisma.stockOut.create({ data: { productName: 'Sync A', branchId: b.id, quantity: 1, sellingPrice: 150, invoiceId: inv.id, createdBy: admin.id } })
   assert.match(run('fix-sold-stock.js'), /--serial/)
   run('fix-sold-stock.js', '--serial', `${inv.invoiceNumber}=SA2L`, '--apply')
   assert.equal(await qty(pa.id, b.id), 1)
   assert.equal((await prisma.serialNumber.findFirst({ where: { productId: pa.id, serialNumber: 'SA2 / SA2L' } })).status, 'SOLD')
   assert.equal((await prisma.serialNumber.findFirst({ where: { productId: pa.id, serialNumber: 'SA1 / SA1L' } })).status, 'AVAILABLE')
+})
+
+test('bulk stock upload: serial count must match, existing serial rejected, stock and serials stay in step', async () => {
+  const XLSX = await import('xlsx')
+  const bulk = await import('../src/modules/bulk-upload/bulk.service.js')
+  const b = await prisma.branch.create({ data: { name: 'Bulk Branch', code: 'BB' } })
+  const admin = await prisma.user.create({ data: { name: 'adminBB', email: 'adminBB@t.local', password: 'x', role: 'BRANCH_ADMIN', branchId: b.id }, include: { permissions: true } })
+  const p = await products.createProduct({ name: 'Bulk Serial', sku: sku(), hasSerialNumbers: true }, admin)
+  const book = (rows) => { const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(rows), 'S'); return XLSX.write(wb, { type: 'buffer', bookType: 'xlsx' }) }
+  const row = (q, sns) => ({ sku: p.sku, branchName: 'Bulk Branch', quantity: q, purchasePrice: 100, serialNumbers: sns })
+  let r = await bulk.bulkUploadStockIn(book([row(2, 'BK-1,BK-2')]), admin)
+  assert.equal(r.success, 1)
+  assert.equal(await qty(p.id, b.id), 2)
+  // re-uploading the same sheet used to add stock again while skipping the serials
+  r = await bulk.bulkUploadStockIn(book([row(2, 'BK-1,BK-2'), row(3, 'BK-7'), row(1, 'BK-8')]), admin)
+  assert.equal(r.success, 1); assert.equal(r.failed, 2)
+  assert.match(r.errors[0].error, /already in the system/)
+  assert.equal(await qty(p.id, b.id), 3)
+  assert.equal(await prisma.serialNumber.count({ where: { productId: p.id, status: 'AVAILABLE' } }), 3, 'stock = serials')
 })
 
 // ── Final invariant — no negative stock anywhere ─────────────────────────────

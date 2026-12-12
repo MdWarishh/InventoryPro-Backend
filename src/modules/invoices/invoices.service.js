@@ -47,6 +47,8 @@ function resolveDates(date, dueDate, fallbackDate) {
   return { invoiceDate, dueDate: due }
 }
 
+const normaliseProductName = (s) => String(s ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '')
+
 /** Validate items and compute totals. Products are looked up once (no N+1). */
 async function buildProcessedItems(items) {
   if (!Array.isArray(items) || items.length === 0) {
@@ -200,6 +202,7 @@ async function processInvoiceItems(tx, ctx) {
   // all invoice writes for this dealer for the duration of the transaction.
   if (dealerId) await lockKey(tx, `dealer:${dealerId}`)
 
+  let productNames = null // loaded on the first typed (free-text) line
   for (const item of processedItems) {
     const label = item.product?.name || item.productName || 'item'
     const purchasePrice = item.productId
@@ -394,7 +397,15 @@ async function processInvoiceItems(tx, ctx) {
 
     // ── NORMAL INVOICE PATH (branch stock) ─────────────────────────────────
     if (!item.productId) {
-      // Free-text service/manual line — no stock involved.
+      // Free-text service/manual line — no stock involved. A typed line carrying
+      // the exact name of a stocked product would sell it without deducting its
+      // stock or serial number, so such a line must be picked from the list.
+      productNames ??= new Map((await tx.product.findMany({ where: { isActive: true }, select: { name: true } }))
+        .map(p => [normaliseProductName(p.name), p.name]))
+      const clash = productNames.get(normaliseProductName(item.productName))
+      if (clash) {
+        throw { statusCode: 400, message: `"${item.productName}" is a product in your stock list. Select "${clash}" from the product list (do not type it) so its stock and serial number are deducted.` }
+      }
       await tx.stockOut.create({ data: baseStockOut })
       continue
     }
