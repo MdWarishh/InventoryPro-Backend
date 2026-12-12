@@ -1,6 +1,6 @@
 import prisma from '../../config/db.js'
 import ExcelJS from 'exceljs'
-import { decrementBranchStock, incrementBranchStock, lockKey, startOfDayFromInput, endOfDayFromInput, istCalendar } from '../../utils/stockLedger.js'
+import { decrementBranchStock, incrementBranchStock, lockKey, startOfDayFromInput, endOfDayFromInput, istCalendar, findExistingSerials } from '../../utils/stockLedger.js'
 import { notifyInventoryChanged } from '../../sse/sse.manager.js'
 import {
   loadClassifiedDealerStockIns, getDealerProductBalance, getDealerBalances, histOriginalQty, histUsedQty,
@@ -927,6 +927,9 @@ async function attachHistoricalSerials(tx, { serials, productId, branchId, histo
   }
 
   if (toCreate.length && branchId) {
+    // a new serial must not already exist under another product name
+    const elsewhere = await findExistingSerials(tx, toCreate)
+    if (elsewhere.length) throw { statusCode: 400, message: `Serial number already in the system: ${elsewhere.join(', ')}` }
     await tx.serialNumber.createMany({
       data: toCreate.map(sn => ({
         serialNumber: sn, productId, branchId,

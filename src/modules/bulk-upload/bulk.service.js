@@ -1,6 +1,7 @@
 import prisma from '../../config/db.js'
 import { parseExcelFile, generateExcelTemplate } from '../../utils/excelParser.js'
 import { generateSKU } from '../../utils/generateSKU.js'
+import { findExistingSerials } from '../../utils/stockLedger.js'
 import bcrypt from 'bcryptjs'
 
 const validateRow = (row, required) => {
@@ -146,11 +147,8 @@ export const bulkUploadStockIn = async (buffer, user) => {
         throw new Error('the same serial number is repeated in this row')
       }
       if (serialNumbers.length) {
-        const existing = await prisma.serialNumber.findMany({
-          where: { productId: product.id, serialNumber: { in: serialNumbers, mode: 'insensitive' } },
-          select: { serialNumber: true },
-        })
-        if (existing.length) throw new Error(`serial number already in the system: ${existing.map(s => s.serialNumber).join(', ')}`)
+        const existing = await findExistingSerials(prisma, serialNumbers)
+        if (existing.length) throw new Error(`serial number already in the system: ${existing.join(', ')}`)
       }
 
       await prisma.$transaction(async (tx) => {

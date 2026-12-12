@@ -189,3 +189,32 @@ export function istCalendar(now = new Date()) {
     yearStart:  new Date(Date.UTC(y, 0, 1)),
   }
 }
+
+/**
+ * One physical hearing aid must exist only once in the system. Finds given
+ * serials that are already recorded under ANY product (case-insensitive; a pair
+ * written as "A / B" matches "B/A", "A" or "B"). Returns ["A / B (Product)", ...].
+ * Used before new serials are created, so the same unit cannot be in stock
+ * under two product names (e.g. "Naida L30-PR" and "Kit Naida L30 PR").
+ */
+const serialParts = (s) => {
+  const whole = String(s ?? '').toUpperCase().replace(/\s+/g, '')
+  // the whole serial always counts; halves of a pair count when long enough to be real serials
+  const parts = whole.split(/[\/,]/).filter(p => p.length >= 4)
+  return [...new Set([whole, ...parts].filter(Boolean))]
+}
+
+export async function findExistingSerials(db, serials, { exceptIds = [] } = {}) {
+  const wanted = new Set(serials.flatMap(serialParts))
+  if (!wanted.size) return []
+  const rows = await db.serialNumber.findMany({
+    where: {
+      OR: [...wanted].map(p => ({ serialNumber: { contains: p, mode: 'insensitive' } })),
+      ...(exceptIds.length && { id: { notIn: exceptIds } }),
+    },
+    select: { serialNumber: true, product: { select: { name: true } } },
+  })
+  return rows
+    .filter(r => serialParts(r.serialNumber).some(p => wanted.has(p)))
+    .map(r => `${r.serialNumber} (${r.product?.name?.trim() ?? 'product'})`)
+}

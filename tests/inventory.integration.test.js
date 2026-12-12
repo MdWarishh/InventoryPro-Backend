@@ -204,7 +204,7 @@ test('serial products: no double sale; stock-in edits need no serial re-entry; s
 
   // Duplicate serial rejected; sold record can't be deleted (history kept)
   const other = await stock.stockIn({ productId: p.id, branchId: ctx.branchA.id, quantity: 1, purchasePrice: 50, serialNumbers: ['X-1'] }, ctx.adminA)
-  await expectReject(stock.updateStockIn(other.id, { serialNumbers: ['S-1'] }, ctx.adminA), /already exists/)
+  await expectReject(stock.updateStockIn(other.id, { serialNumbers: ['S-1'] }, ctx.adminA), /already in the system: S-1/)
   await expectReject(stock.deleteStockIn(si.id, ctx.adminA), /already sold/)
 })
 
@@ -714,11 +714,18 @@ test('dashboard profit subtracts purchase cost; staff get no profit; low stock =
   await stock.stockIn({ productId: q.id, branchId: b.id, quantity: 1, purchasePrice: 5, mrp: 10 }, admin)
   await invoices.createInvoice({ branchId: b.id, customerName: 'C', items: [{ productId: q.id, quantity: 1, sellingPrice: 10 }] }, admin)
   await invoices.createInvoice({ branchId: b.id, customerName: 'C', items: [{ productId: p.id, quantity: 1, sellingPrice: 15000, gstRate: 0 }] }, admin)
+  await invoices.createInvoice({ branchId: b.id, customerName: 'Therapy', items: [{ productName: 'Speech Therapy 1-session', quantity: 1, sellingPrice: 500 }] }, admin)
   await prisma.expense.create({ data: { amount: 1000, branchId: b.id, createdBy: admin.id } })
+  // paying the company for stock is the stock's cost, already counted when units sell
+  await prisma.expense.create({ data: { amount: 500000, category: 'Supplier Payment', branchId: b.id, createdBy: admin.id } })
+  await prisma.expense.create({ data: { amount: 300000, category: 'company payment', branchId: b.id, createdBy: admin.id } })
   const d = await reports.getDashboardStats(admin, b.id)
-  assert.equal(d.monthProfit, 15000 + 10 - 10000 - 5 - 1000, 'sale − purchase cost − expense')
+  assert.equal(d.monthProfit, 15000 + 10 + 500 - 10000 - 5 - 1000, 'sale − purchase cost − expense (therapy has no cost)')
+  assert.equal(d.profitCostMissing.month, 0, 'a service line is not a missing cost')
   assert.equal(d.totalProfit, d.monthProfit)
   assert.equal(d.monthCogs, 10005)
+  assert.equal(d.monthSupplierPayments, 800000)
+  assert.equal(d.monthExpense, 1000)
   assert.equal(d.lowStockCount, 1, 'ProfitItem 2 left (≤2) is low; EmptyItem 0 is out of stock, not low')
   assert.equal(d.outOfStockCount, 1)
   const future = new Date(Date.now() + 3 * 86400e3).toISOString().slice(0, 10)
@@ -1036,6 +1043,17 @@ test('one month of mixed use: every count still matches the serials on the shelf
   assert.equal(dash.profitCostMissing.month, 0)
   const rep = await stock.getCurrentStock(admin, { branchId: b1.id })
   assert.equal(rep.find(x => x.productId === P.id).currentStock, 7, 'Stock page shows the same number')
+})
+
+test('one hearing aid cannot be stocked under two product names', async () => {
+  const a = await products.createProduct({ name: 'Naida L30-PR X', sku: sku(), hasSerialNumbers: true }, ctx.adminA)
+  const k = await products.createProduct({ name: 'Kit Naida L30 PR X', sku: sku(), hasSerialNumbers: true }, ctx.adminA)
+  await stock.stockIn({ productId: a.id, branchId: ctx.branchA.id, quantity: 1, purchasePrice: 1, serialNumbers: ['ZZ30K3C / ZZ30K3A'] }, ctx.adminA)
+  for (const sn of ['zz30k3a/zz30k3c', 'ZZ30K3C', 'ZZ30K3A / ZZ30K99'])
+    await expectReject(stock.stockIn({ productId: k.id, branchId: ctx.branchA.id, quantity: 1, purchasePrice: 1, serialNumbers: [sn] }, ctx.adminA), /already in the system: ZZ30K3C \/ ZZ30K3A \(Naida L30-PR X\)/)
+  assert.equal(await qty(k.id, ctx.branchA.id), 0)
+  await stock.stockIn({ productId: k.id, branchId: ctx.branchA.id, quantity: 1, purchasePrice: 1, serialNumbers: ['ZZ30K77 / ZZ30K78'] }, ctx.adminA)
+  assert.equal(await qty(k.id, ctx.branchA.id), 1)
 })
 
 // ── Final invariant — no negative stock anywhere ─────────────────────────────

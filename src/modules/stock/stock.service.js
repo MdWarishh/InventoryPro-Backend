@@ -3,7 +3,7 @@ import { sendLowStockNotification } from '../notifications/notifications.service
 import {
   decrementBranchStock, incrementBranchStock, recordPurchasePrice, getEffectivePurchasePrice,
   startOfDayFromInput, endOfDayFromInput, lockRow,
-  istCalendar,
+  istCalendar, findExistingSerials,
 } from '../../utils/stockLedger.js'
 import { assertProductWritable } from '../products/products.service.js'
 import { notifyInventoryChanged } from '../../sse/sse.manager.js'
@@ -104,12 +104,9 @@ export const stockIn = async (data, user) => {
     })
 
     if (serialNumbers.length) {
-      const existing = await tx.serialNumber.findMany({
-        where: { serialNumber: { in: serialNumbers }, productId },
-        select: { serialNumber: true },
-      })
+      const existing = await findExistingSerials(tx, serialNumbers)
       if (existing.length > 0) {
-        throw { statusCode: 409, message: `Duplicate serial numbers: ${existing.map(s => s.serialNumber).join(', ')}` }
+        throw { statusCode: 409, message: `Serial number already in the system: ${existing.join(', ')}` }
       }
       await tx.serialNumber.createMany({
         data: serialNumbers.map(sn => ({ serialNumber: sn, productId, branchId, status: 'AVAILABLE', stockInId: stockInRecord.id })),
@@ -199,11 +196,8 @@ export const updateStockIn = async (id, data, user) => {
         if (res.count !== toRemove.length) throw { statusCode: 409, message: 'Some serial numbers were sold meanwhile. Reload and try again.' }
       }
       if (toAdd.length) {
-        const dups = await tx.serialNumber.findMany({
-          where: { serialNumber: { in: toAdd }, productId: existing.productId },
-          select: { serialNumber: true },
-        })
-        if (dups.length) throw { statusCode: 409, message: `Serial number already exists for this product: ${dups.map(d => d.serialNumber).join(', ')}` }
+        const dups = await findExistingSerials(tx, toAdd, { exceptIds: toRemove.map(r => r.id) })
+        if (dups.length) throw { statusCode: 409, message: `Serial number already in the system: ${dups.join(', ')}` }
         await tx.serialNumber.createMany({
           data: toAdd.map(sn => ({ serialNumber: sn, productId: existing.productId, branchId: existing.branchId, status: 'AVAILABLE', stockInId: id })),
         })

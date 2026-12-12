@@ -4,6 +4,10 @@ import { generateExcelReport } from '../../utils/excelParser.js'
 import { loadClassifiedDealerStockIns } from '../dealers/dealerInventory.js'
 import { buildHistoricalCostResolver, lineUnitCost } from '../../utils/costResolver.js'
 
+// Expense categories that are payments to suppliers for stock (not running costs).
+const SUPPLIER_PAYMENT_CATEGORIES = new Set(['supplierpayment', 'supplierpayments', 'productcost', 'companypayment', 'companypayments', 'stockpurchase'])
+export const isSupplierPaymentCategory = (c) => SUPPLIER_PAYMENT_CATEGORIES.has(String(c ?? '').toLowerCase().replace(/[^a-z]/g, ''))
+
 // Old "Give Stock" rows (saved before the origin column existed) are stored as
 // origin PURCHASE although they are stock moved TO a dealer, not a purchase.
 // Uses the same classification as every dealer screen; real purchases from a
@@ -89,11 +93,13 @@ prisma.stockOut.findMany({ where: { ...invoiceFilter, date: { gte: startOfMonth 
       },
     }),
    prisma.stockOut.findMany({ where: invoiceFilter, select: { sellingPrice: true, quantity: true, invoiceId: true, productId: true, purchasePrice: true, date: true } }), 
-    prisma.expense.aggregate({
+    prisma.expense.groupBy({
+      by: ['category'],
       where: filter.branchId ? { branchId: filter.branchId } : {},
       _sum: { amount: true },
     }),
-    prisma.expense.aggregate({
+    prisma.expense.groupBy({
+      by: ['category'],
       where: {
         ...(filter.branchId ? { branchId: filter.branchId } : {}),
         date: { gte: startOfMonth },
@@ -131,17 +137,28 @@ const todaySalesAmount = todayInvoices.reduce((sum, inv) => sum + inv.totalAmoun
 const monthSalesAmount = monthInvoices.reduce((sum, inv) => sum + inv.totalAmount, 0)
 const totalRevenue = allInvoices.reduce((sum, inv) => sum + inv.totalAmount, 0)
 
-  const totalExpense = totalExpenseAgg._sum.amount || 0
-  const monthExpense  = monthExpenseAgg._sum.amount || 0
+  // Payments to the hearing-aid companies for stock are not an expense of the
+  // month: that money is the purchase cost of the stock, which is already
+  // subtracted as the units are sold. Counting it again would show a loss.
+  const splitExpenses = (groups) => groups.reduce((acc, g) => {
+    acc[isSupplierPaymentCategory(g.category) ? 'supplier' : 'operating'] += g._sum.amount || 0
+    return acc
+  }, { operating: 0, supplier: 0 })
+  const totalExp = splitExpenses(totalExpenseAgg)
+  const monthExp = splitExpenses(monthExpenseAgg)
+  const totalExpense = totalExp.operating
+  const monthExpense  = monthExp.operating
   // Profit = sales (without GST, after discount) − purchase cost of the units
   // sold − expenses. The cost of each sold unit is the purchase price saved on
   // the sale line (or the price in effect on the sale date for old lines).
-  // Lines whose cost is unknown (typed-in items, products without a purchase
-  // price) are counted in profitCostMissing so the number is never silently high.
+  // Product lines whose cost is unknown (no purchase price, or a ₹1 placeholder)
+  // are counted in profitCostMissing so the number is never silently high.
   const resolveCost = await buildHistoricalCostResolver(prisma, allStockOuts)
   const costOf = (lines) => lines.reduce((acc, l) => {
     const unit = lineUnitCost(resolveCost, l)
-    if (unit == null || unit <= 1) acc.missing += 1   // ₹0/₹1 = placeholder, not a real cost
+    // Typed-in lines (therapy, assessment, services) have no purchase cost — 0 is right.
+    // A stock product at ₹0/₹1 is a placeholder price, not a real cost → flag it.
+    if (l.productId && (unit == null || unit <= 1)) acc.missing += 1
     acc.cogs += (unit || 0) * l.quantity
     return acc
   }, { cogs: 0, missing: 0 })
@@ -194,6 +211,8 @@ monthSales: { amount: monthSalesAmount, count: monthSalesInvoiceIds.size },
       monthExpense,
       totalProfit,
       monthProfit,
+      totalSupplierPayments: totalExp.supplier,
+      monthSupplierPayments: monthExp.supplier,
       totalCogs: allCost.cogs,
       monthCogs: monthCost.cogs,
       profitCostMissing: { allTime: allCost.missing, month: monthCost.missing },
