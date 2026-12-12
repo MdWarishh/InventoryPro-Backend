@@ -1,6 +1,6 @@
 import prisma from '../../config/db.js'
 import ExcelJS from 'exceljs'
-import { decrementBranchStock, incrementBranchStock, lockKey, startOfDayFromInput, endOfDayFromInput } from '../../utils/stockLedger.js'
+import { decrementBranchStock, incrementBranchStock, lockKey, startOfDayFromInput, endOfDayFromInput, istCalendar } from '../../utils/stockLedger.js'
 import { notifyInventoryChanged } from '../../sse/sse.manager.js'
 import {
   loadClassifiedDealerStockIns, getDealerProductBalance, getDealerBalances, histOriginalQty, histUsedQty,
@@ -359,9 +359,7 @@ export const getDealerStockInHistory = async (dealerId, { page = 1, limit = 20, 
   const history = combined.slice(skip, skip + Number(limit))
   const total = realTotal + histTotal
 
-  const now = new Date()
-  const monthStart = new Date(now.getFullYear(), now.getMonth(), 1)
-  const monthEnd   = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999)
+  const { monthStart, monthEnd } = istCalendar()
 
   // ✅ Sale ab sirf Invoice se
   const [allStockIns, allHistoricalIns, monthInvoiceStockOuts] = await Promise.all([
@@ -400,10 +398,7 @@ export const getDealerStockInHistory = async (dealerId, { page = 1, limit = 20, 
 // ─── DEALER STOCK SUMMARY ─────────────────────────────────────────────────────
 
 export const getDealerStockSummary = async (dealerId) => {
-  const now = new Date()
-  const monthStart = new Date(now.getFullYear(), now.getMonth(), 1)
-  const monthEnd   = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999)
-  const yearStart  = new Date(now.getFullYear(), 0, 1)
+  const { monthStart, monthEnd, yearStart } = istCalendar()
 
   const [stockIns, historicalRecords, invoiceStockOuts, dealerInvoices] = await Promise.all([
     loadClassifiedDealerStockIns(prisma, { dealerId }, { product: { select: { id: true, name: true, sku: true, hasSerialNumbers: true } } }),
@@ -840,9 +835,7 @@ export const createDealerSalesReturn = async (dealerId, data, createdBy, user = 
 // ─── DEALERS OVERVIEW STATS ───────────────────────────────────────────────────
 
 export const getDealersOverviewStats = async (branchId) => {
-  const now = new Date()
-  const monthStart = new Date(now.getFullYear(), now.getMonth(), 1)
-  const monthEnd   = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999)
+  const { monthStart, monthEnd } = istCalendar()
   const inMonth = (d) => d && new Date(d) >= monthStart && new Date(d) <= monthEnd
 
   const dealerCond = { isActive: true, ...(branchId && { branchId }) }
@@ -1456,12 +1449,11 @@ export const getDealerGraphData = async (dealerId) => {
     realStockIns.reduce((s, si) => s + (si.mrp || 0) * si.quantity, 0) +
     historical.reduce((s, h) => s + (h.mrp || 0) * (h.serialNumbers?.length || h.quantity), 0)
 
-  const now = new Date()
-  const yearStart = new Date(now.getFullYear(), 0, 1)
+  const { yearStart } = istCalendar()
   const monthlySales = Array(12).fill(0)
   invoiceStockOuts.forEach(so => {
     const d = new Date(so.date)
-    if (d >= yearStart) monthlySales[d.getMonth()] += so.sellingPrice * so.quantity
+    if (d >= yearStart) monthlySales[d.getUTCMonth()] += so.sellingPrice * so.quantity
   })
 
   return { allTimePurchasePrice, allTimeSalesPrice, allTimeProfit, stockValueMrp, monthlySales, allTimeCOGS }
@@ -1557,9 +1549,7 @@ export const getDealerSalesStats = async (dealerId) => {
   const dealer = await prisma.dealer.findUnique({ where: { id: dealerId } })
   if (!dealer) throw { statusCode: 404, message: 'Dealer not found.' }
 
-  const now = new Date()
-  const monthStart = new Date(now.getFullYear(), now.getMonth(), 1)
-  const monthEnd   = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999)
+  const { monthStart, monthEnd } = istCalendar()
 
   const [monthInvoices, monthInvoiceStockOuts] = await Promise.all([
     prisma.invoice.findMany({ where: { dealerId, date: { gte: monthStart, lte: monthEnd } }, select: { totalAmount: true } }),

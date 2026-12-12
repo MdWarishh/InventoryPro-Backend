@@ -1,7 +1,8 @@
 import prisma from '../../config/db.js'
-import { startOfDayFromInput, endOfDayFromInput } from '../../utils/stockLedger.js'
+import { startOfDayFromInput, endOfDayFromInput, istCalendar } from '../../utils/stockLedger.js'
 import { generateExcelReport } from '../../utils/excelParser.js'
 import { loadClassifiedDealerStockIns } from '../dealers/dealerInventory.js'
+import { buildHistoricalCostResolver, lineUnitCost } from '../../utils/costResolver.js'
 
 // Old "Give Stock" rows (saved before the origin column existed) are stored as
 // origin PURCHASE although they are stock moved TO a dealer, not a purchase.
@@ -38,9 +39,8 @@ const getDealerHistFilter = (user, branchId) => {
 export const getDashboardStats = async (user, branchId) => {
   const filter = getBranchFilter(user, branchId)
   const invoiceFilter = { ...filter, invoiceId: { not: null } }   // ✅ NEW
-  const today = new Date()
-  const startOfToday = new Date(today.setHours(0, 0, 0, 0))
-  const startOfMonth = new Date(today.getFullYear(), today.getMonth(), 1)
+  // Clinic calendar (IST), independent of the server's time zone.
+  const { todayStart: startOfToday, monthStart: startOfMonth } = istCalendar()
 
   const [
     totalStockValue,
@@ -61,9 +61,13 @@ export const getDashboardStats = async (user, branchId) => {
     prisma.productStock.findMany({
       where: { ...filter, product: { isActive: true } },
       include: { product: { select: { minStockAlert: true } } },
-    }).then(stocks => stocks.filter(s => s.currentStock <= s.product.minStockAlert).length),
+    // Same rule as the Stock page: low = 1..minStockAlert; 0 is "out of stock".
+    }).then(stocks => ({
+      low: stocks.filter(s => s.currentStock > 0 && s.currentStock <= s.product.minStockAlert).length,
+      out: stocks.filter(s => s.currentStock <= 0).length,
+    })),
  prisma.stockOut.findMany({ where: { ...invoiceFilter, date: { gte: startOfToday } }, select: { sellingPrice: true, quantity: true, invoiceId: true } }),
-prisma.stockOut.findMany({ where: { ...invoiceFilter, date: { gte: startOfMonth } }, select: { sellingPrice: true, quantity: true, invoiceId: true } }),
+prisma.stockOut.findMany({ where: { ...invoiceFilter, date: { gte: startOfMonth } }, select: { sellingPrice: true, quantity: true, invoiceId: true, productId: true, purchasePrice: true, date: true } }),
     // Catalog count: active products carried by this branch (all active products
     // when no branch is selected). Previously this ignored the branch entirely.
     prisma.product.count({
@@ -84,7 +88,7 @@ prisma.stockOut.findMany({ where: { ...invoiceFilter, date: { gte: startOfMonth 
         branch: { select: { name: true } },
       },
     }),
-   prisma.stockOut.findMany({ where: invoiceFilter, select: { sellingPrice: true, quantity: true, invoiceId: true } }), 
+   prisma.stockOut.findMany({ where: invoiceFilter, select: { sellingPrice: true, quantity: true, invoiceId: true, productId: true, purchasePrice: true, date: true } }), 
     prisma.expense.aggregate({
       where: filter.branchId ? { branchId: filter.branchId } : {},
       _sum: { amount: true },
@@ -119,8 +123,8 @@ const allInvoiceIds   = [...new Set(allStockOuts.map(s => s.invoiceId))]
 
 const [todayInvoices, monthInvoices, allInvoices] = await Promise.all([
   todayInvoiceIds.length ? prisma.invoice.findMany({ where: { id: { in: todayInvoiceIds } }, select: { totalAmount: true } }) : [],
-  monthInvoiceIds.length ? prisma.invoice.findMany({ where: { id: { in: monthInvoiceIds } }, select: { totalAmount: true } }) : [],
-  allInvoiceIds.length ? prisma.invoice.findMany({ where: { id: { in: allInvoiceIds } }, select: { totalAmount: true } }) : [],
+  monthInvoiceIds.length ? prisma.invoice.findMany({ where: { id: { in: monthInvoiceIds } }, select: { totalAmount: true, gstAmount: true } }) : [],
+  allInvoiceIds.length ? prisma.invoice.findMany({ where: { id: { in: allInvoiceIds } }, select: { totalAmount: true, gstAmount: true } }) : [],
 ])
 
 const todaySalesAmount = todayInvoices.reduce((sum, inv) => sum + inv.totalAmount, 0)
@@ -129,8 +133,23 @@ const totalRevenue = allInvoices.reduce((sum, inv) => sum + inv.totalAmount, 0)
 
   const totalExpense = totalExpenseAgg._sum.amount || 0
   const monthExpense  = monthExpenseAgg._sum.amount || 0
-  const totalProfit = totalRevenue - totalExpense
-  const monthProfit  = monthSalesAmount - monthExpense
+  // Profit = sales (without GST, after discount) − purchase cost of the units
+  // sold − expenses. The cost of each sold unit is the purchase price saved on
+  // the sale line (or the price in effect on the sale date for old lines).
+  // Lines whose cost is unknown (typed-in items, products without a purchase
+  // price) are counted in profitCostMissing so the number is never silently high.
+  const resolveCost = await buildHistoricalCostResolver(prisma, allStockOuts)
+  const costOf = (lines) => lines.reduce((acc, l) => {
+    const unit = lineUnitCost(resolveCost, l)
+    if (unit == null || unit <= 1) acc.missing += 1   // ₹0/₹1 = placeholder, not a real cost
+    acc.cogs += (unit || 0) * l.quantity
+    return acc
+  }, { cogs: 0, missing: 0 })
+  const exGst = (invs) => invs.reduce((sum, inv) => sum + inv.totalAmount - (inv.gstAmount || 0), 0)
+  const allCost = costOf(allStockOuts)
+  const monthCost = costOf(monthSales)
+  const totalProfit = exGst(allInvoices) - allCost.cogs - totalExpense
+  const monthProfit  = exGst(monthInvoices) - monthCost.cogs - monthExpense
 
   // Both stock values are computed from the live branch stock (currentStock), so
   // they go down automatically when stock goes out and up when stock comes in.
@@ -157,7 +176,8 @@ const monthSalesInvoiceIds = new Set(monthSales.map(s => s.invoiceId))
 
   return {
     totalStock: totalStockValue._sum.currentStock || 0,
-    lowStockCount,
+    lowStockCount: lowStockCount.low,
+    outOfStockCount: lowStockCount.out,
  todaySales: { amount: todaySalesAmount, count: todaySalesInvoiceIds.size },
 monthSales: { amount: monthSalesAmount, count: monthSalesInvoiceIds.size },
   totalProducts,
@@ -165,13 +185,19 @@ monthSales: { amount: monthSalesAmount, count: monthSalesInvoiceIds.size },
     recentStockIns,
     recentStockOuts,
     totalRevenue,
-    totalExpense,
-    totalProfit,
-    monthExpense,
-    monthProfit,
     totalStockValueMrp,
-    // Cost values are admin-only (same rule as purchase prices everywhere else).
-    ...(canSeeCost && { totalStockValuePurchase }),
+    // Cost and profit values are admin-only (same rule as purchase prices
+    // everywhere else) — they are not even sent to staff.
+    ...(canSeeCost && {
+      totalStockValuePurchase,
+      totalExpense,
+      monthExpense,
+      totalProfit,
+      monthProfit,
+      totalCogs: allCost.cogs,
+      monthCogs: monthCost.cogs,
+      profitCostMissing: { allTime: allCost.missing, month: monthCost.missing },
+    }),
   }
 }
 
@@ -210,7 +236,7 @@ export const getSalesReport = async (user, { branchId, startDate, endDate, group
   const grouped = {}
   for (const inv of invoices) {
     const key = groupBy === 'month'
-      ? `${inv.date.getFullYear()}-${String(inv.date.getMonth() + 1).padStart(2, '0')}`
+      ? `${inv.date.getUTCFullYear()}-${String(inv.date.getUTCMonth() + 1).padStart(2, '0')}`
       : inv.date.toISOString().split('T')[0]
     if (!grouped[key]) grouped[key] = { date: key, revenue: 0, quantity: 0, count: 0 }
     grouped[key].revenue += inv.totalAmount
@@ -218,7 +244,7 @@ export const getSalesReport = async (user, { branchId, startDate, endDate, group
   }
   for (const sale of sales) {
     const key = groupBy === 'month'
-      ? `${sale.date.getFullYear()}-${String(sale.date.getMonth() + 1).padStart(2, '0')}`
+      ? `${sale.date.getUTCFullYear()}-${String(sale.date.getUTCMonth() + 1).padStart(2, '0')}`
       : sale.date.toISOString().split('T')[0]
     if (grouped[key]) grouped[key].quantity += sale.quantity
   }
@@ -384,44 +410,73 @@ const totalSalesCount = salesInvoiceIds.length
 
 // ✅ GST report — origin: PURCHASE filter add kiya (dealer-supply/return GST claim mein nahi aana chahiye,
 //    kyunki wo real supplier se GST-invoiced purchase nahi hai — internal stock movement hai)
+// GST is taken from what each invoice line actually charged (StockOut.gstRate),
+// not from the product master — a hearing aid billed at 0% must not show 18%.
+// Only invoice lines are sales (manual stock-outs are not). Inter-state supply
+// (place of supply / buyer GSTIN state ≠ branch state) is IGST, else CGST+SGST.
+const stateOf = (gstin) => (/^\d\d/.test(String(gstin ?? '').trim()) ? String(gstin).trim().slice(0, 2) : null)
+
+const loadGstSales = async (filter) => {
+  const sales = await prisma.stockOut.findMany({
+    where: { ...filter, invoiceId: { not: null } },
+    include: {
+      product: { select: { name: true, sku: true, hsnCode: true } },
+      invoice: { select: { invoiceNumber: true, customerGST: true, customerName: true, placeOfSupplyCode: true } },
+    },
+    orderBy: { date: 'asc' },
+  })
+  const branchIds = [...new Set(sales.map(s => s.branchId))]
+  const settings = branchIds.length
+    ? await prisma.settings.findMany({ where: { branchId: { in: branchIds } }, select: { branchId: true, stateCode: true, gstin: true, placeOfSupplyCode: true } })
+    : []
+  const code = (v) => (/^\d{1,2}$/.test(String(v ?? '').trim()) ? String(v).trim().padStart(2, '0') : null)
+  const sellerState = new Map(settings.map(st => [st.branchId, {
+    seller: stateOf(st.gstin) || code(st.stateCode),
+    defaultPos: code(st.placeOfSupplyCode),
+  }]))
+  return sales.map(s => {
+    const rate = Number(s.gstRate) || 0
+    const taxable = s.sellingPrice * s.quantity
+    const tax = (taxable * rate) / 100
+    const st = sellerState.get(s.branchId) || {}
+    const seller = st.seller || null
+    const buyer = s.invoice?.placeOfSupplyCode || stateOf(s.invoice?.customerGST) || st.defaultPos || seller
+    const inter = !!(seller && buyer && buyer !== seller)
+    return {
+      s, rate, taxable, tax,
+      cgst: inter ? 0 : tax / 2,
+      sgst: inter ? 0 : tax / 2,
+      igst: inter ? tax : 0,
+    }
+  })
+}
+
 export const getGSTReport = async (user, { branchId, month, year, type = 'summary' } = {}) => {
   const filter = getBranchFilter(user, branchId)
 
-  const startDate = new Date(year, month - 1, 1)
-  const endDate = new Date(year, month, 0, 23, 59, 59)
+  // Dates are stored as calendar dates (UTC midnight), so the month is a UTC range.
+  const startDate = new Date(Date.UTC(year, month - 1, 1))
+  const endDate = new Date(Date.UTC(year, month, 0, 23, 59, 59, 999))
   filter.date = { gte: startDate, lte: endDate }
 
   const purchaseFilter = { ...filter, origin: 'PURCHASE' } // ✅ FIX
 
   if (type === 'gstr1') {
-    const sales = await prisma.stockOut.findMany({
-      where: filter,
-      include: {
-        product: { select: { name: true, sku: true, gstRate: true, hsnCode: true, sellingPrice: true } },
-        branch: { select: { name: true } },
-        invoice: { select: { invoiceNumber: true, customerGST: true, customerName: true } },
-      },
-      orderBy: { date: 'asc' },
-    })
-
-    return sales
-  .filter(s => s.product) // ✅ null product wale skip
-  .map(s => ({
-    invoiceNumber: s.invoice?.invoiceNumber || 'N/A',
-    invoiceDate: s.date,
-    customerName: s.invoice?.customerName || s.customerName || 'Consumer',
-    customerGST: s.invoice?.customerGST || 'N/A',
-    hsnCode: s.product.hsnCode || 'N/A',
-    productName: s.product.name,
-    quantity: s.quantity,
-    taxableValue: s.sellingPrice * s.quantity,
-    gstRate: s.product.gstRate,
-    cgst: (s.sellingPrice * s.quantity * s.product.gstRate) / 200,
-    sgst: (s.sellingPrice * s.quantity * s.product.gstRate) / 200,
-    igst: 0,
-    totalTax: (s.sellingPrice * s.quantity * s.product.gstRate) / 100,
-    invoiceValue: s.sellingPrice * s.quantity * (1 + s.product.gstRate / 100),
-  }))
+    const lines = await loadGstSales(filter)
+    return lines.map(({ s, rate, taxable, tax, cgst, sgst, igst }) => ({
+      invoiceNumber: s.invoice?.invoiceNumber || 'N/A',
+      invoiceDate: s.date,
+      customerName: s.invoice?.customerName || s.customerName || 'Consumer',
+      customerGST: s.invoice?.customerGST || 'N/A',
+      hsnCode: s.product?.hsnCode || 'N/A',
+      productName: s.product?.name || s.productName || 'Item',
+      quantity: s.quantity,
+      taxableValue: taxable,
+      gstRate: rate,
+      cgst, sgst, igst,
+      totalTax: tax,
+      invoiceValue: taxable + tax,
+    }))
   }
 
   if (type === 'gstr2') {
@@ -453,33 +508,32 @@ export const getGSTReport = async (user, { branchId, month, year, type = 'summar
   }))
   }
 
-  const [salesData, purchaseDataRaw] = await Promise.all([
-    prisma.stockOut.findMany({ where: filter, include: { product: { select: { gstRate: true } } } }),
+  const [salesLines, purchaseDataRaw] = await Promise.all([
+    loadGstSales(filter),
     prisma.stockIn.findMany({ where: purchaseFilter, include: { product: { select: { gstRate: true } } } }), // ✅ FIX
   ])
   const purchaseData = await withoutDealerTransfers(purchaseDataRaw)
 
- const salesByRate = {}
-for (const s of salesData) {
-  if (!s.product) continue // ✅ null product skip
-  const rate = s.product.gstRate
-  const taxable = s.sellingPrice * s.quantity
-  if (!salesByRate[rate]) salesByRate[rate] = { rate, taxableValue: 0, cgst: 0, sgst: 0, totalTax: 0 }
-  salesByRate[rate].taxableValue += taxable
-  salesByRate[rate].cgst += (taxable * rate) / 200
-  salesByRate[rate].sgst += (taxable * rate) / 200
-  salesByRate[rate].totalTax += (taxable * rate) / 100
-}
+  const salesByRate = {}
+  for (const l of salesLines) {
+    const r = (salesByRate[l.rate] ||= { rate: l.rate, taxableValue: 0, cgst: 0, sgst: 0, igst: 0, totalTax: 0 })
+    r.taxableValue += l.taxable
+    r.cgst += l.cgst
+    r.sgst += l.sgst
+    r.igst += l.igst
+    r.totalTax += l.tax
+  }
 
-const totalOutputTax = salesData.reduce((sum, s) => s.product ? sum + (s.sellingPrice * s.quantity * s.product.gstRate) / 100 : sum, 0)
-const totalInputTax = purchaseData.reduce((sum, p) => p.product ? sum + (p.purchasePrice * p.quantity * p.product.gstRate) / 100 : sum, 0)
+  const totalOutputTax = salesLines.reduce((sum, l) => sum + l.tax, 0)
+  // Input tax is an estimate: stock-ins carry no GST column, so the product's rate is used.
+  const totalInputTax = purchaseData.reduce((sum, p) => p.product ? sum + (p.purchasePrice * p.quantity * p.product.gstRate) / 100 : sum, 0)
 
   return {
     month, year,
     outputTax: totalOutputTax,
     inputTax: totalInputTax,
     netPayable: totalOutputTax - totalInputTax,
-    byRate: Object.values(salesByRate),
+    byRate: Object.values(salesByRate).sort((x, y) => x.rate - y.rate),
   }
 }
 

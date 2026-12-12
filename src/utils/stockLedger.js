@@ -168,3 +168,24 @@ export function endOfDayFromInput(value) {
 
 /** Stable ordering for invoice line items. */
 export const STOCK_OUT_LINE_ORDER = [{ lineOrder: 'asc' }, { createdAt: 'asc' }, { id: 'asc' }]
+
+/**
+ * Today / this month / this year in the clinic's calendar (India, IST), as
+ * date-only values (UTC midnight) — the same form invoice, expense and stock
+ * dates are stored in. Independent of the server's time zone, so between
+ * 00:00 and 05:30 IST "today" is already the new day, and the 1st of the month
+ * belongs to the new month.
+ */
+export function istCalendar(now = new Date()) {
+  const ist = new Date(now.getTime() + 5.5 * 60 * 60 * 1000)
+  const y = ist.getUTCFullYear(), m = ist.getUTCMonth(), d = ist.getUTCDate()
+  return {
+    year: y,
+    month: m,                                                   // 0-11
+    todayStart: new Date(Date.UTC(y, m, d)),
+    todayEnd:   new Date(Date.UTC(y, m, d, 23, 59, 59, 999)),
+    monthStart: new Date(Date.UTC(y, m, 1)),
+    monthEnd:   new Date(Date.UTC(y, m + 1, 0, 23, 59, 59, 999)),
+    yearStart:  new Date(Date.UTC(y, 0, 1)),
+  }
+}

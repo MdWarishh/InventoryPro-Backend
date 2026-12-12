@@ -1,6 +1,6 @@
 import prisma from '../../config/db.js'
 import { startOfMonth, endOfMonth, startOfDay, endOfDay } from 'date-fns'
-import { startOfDayFromInput, endOfDayFromInput } from '../../utils/stockLedger.js'
+import { startOfDayFromInput, endOfDayFromInput, istCalendar } from '../../utils/stockLedger.js'
 
 // "To" dates are inclusive of the whole day (previously `lte <date>` = midnight,
 // which silently dropped every expense recorded on the last day of a range).
@@ -22,8 +22,8 @@ const utcMonthRange = (y, m) => ({
 })
 
 const currentMonthRange = () => {
-  const now = new Date()
-  return { gte: startOfMonth(now), lte: endOfMonth(now) }
+  const { monthStart, monthEnd } = istCalendar()
+  return { gte: monthStart, lte: monthEnd }
 }
 
 // ─── Flexible date filter, shared by getExpenses() and getExpenseStats() ───
@@ -246,8 +246,7 @@ export const getExpenseStats = async (query, user) => {
 
   const total = expenses.reduce((sum, e) => sum + e.amount, 0)
 
-  const todayStart = startOfDay(new Date())
-  const todayEnd = endOfDay(new Date())
+  const { todayStart, todayEnd } = istCalendar()
   const todayTotal = expenses
     .filter((e) => e.date >= todayStart && e.date <= todayEnd)
     .reduce((sum, e) => sum + e.amount, 0)

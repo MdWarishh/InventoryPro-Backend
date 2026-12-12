@@ -7,6 +7,7 @@ import {
 } from '../../utils/stockLedger.js'
 import { getDealerProductBalance } from '../dealers/dealerInventory.js'
 import { resolvePlaceOfSupply } from '../../utils/gstStates.js'
+import { buildHistoricalCostResolver } from '../../utils/costResolver.js'
 import { notifyInventoryChanged } from '../../sse/sse.manager.js'
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -821,31 +822,6 @@ export const bulkAssignLabel = async (invoiceIds, labelId, user) => {
 
 const EXPORT_MAX_INVOICES = 20000
 
-/** Batched, read-only purchase-price lookup for lines created before the snapshot column existed. */
-async function buildHistoricalCostResolver(lines) {
-  const productIds = [...new Set(lines.filter(l => l.purchasePrice == null && l.productId).map(l => l.productId))]
-  if (!productIds.length) return () => null
-  const [history, purchases, products] = await Promise.all([
-    prisma.productPriceHistory.findMany({ where: { productId: { in: productIds } }, orderBy: { effectiveFrom: 'asc' } }),
-    prisma.stockIn.findMany({ where: { productId: { in: productIds }, origin: 'PURCHASE' }, select: { productId: true, date: true, purchasePrice: true }, orderBy: { date: 'asc' } }),
-    prisma.product.findMany({ where: { id: { in: productIds } }, select: { id: true, purchasePrice: true } }),
-  ])
-  const group = (rows, dateKey) => {
-    const m = new Map()
-    for (const r of rows) (m.get(r.productId) || m.set(r.productId, []).get(r.productId)).push({ at: new Date(r[dateKey]), price: r.purchasePrice })
-    return m
-  }
-  const histMap = group(history, 'effectiveFrom')
-  const purchaseMap = group(purchases, 'date')
-  const current = new Map(products.map(p => [p.id, p.purchasePrice]))
-  const latestBefore = (arr, at) => {
-    let found = null
-    for (const r of arr || []) { if (r.at <= at) found = r.price; else break }
-    return found
-  }
-  return (productId, at) => latestBefore(histMap.get(productId), at) ?? latestBefore(purchaseMap.get(productId), at) ?? current.get(productId) ?? null
-}
-
 export const exportInvoicesExcel = async (user, filters = {}) => {
   const where = buildInvoiceWhere(user, filters)
   const showCost = canSeeCost(user)
@@ -872,7 +848,7 @@ export const exportInvoicesExcel = async (user, filters = {}) => {
   const branchName = new Map(branches.map(b => [b.id, b.name]))
 
   const allLines = invoices.flatMap(inv => inv.stockOuts)
-  const resolveCost = showCost ? await buildHistoricalCostResolver(allLines) : () => null
+  const resolveCost = showCost ? await buildHistoricalCostResolver(prisma, allLines) : () => null
 
   const wb = new ExcelJS.Workbook()
   wb.creator = 'Inventory Management System'

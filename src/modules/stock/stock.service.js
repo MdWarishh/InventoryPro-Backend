@@ -3,6 +3,7 @@ import { sendLowStockNotification } from '../notifications/notifications.service
 import {
   decrementBranchStock, incrementBranchStock, recordPurchasePrice, getEffectivePurchasePrice,
   startOfDayFromInput, endOfDayFromInput, lockRow,
+  istCalendar,
 } from '../../utils/stockLedger.js'
 import { assertProductWritable } from '../products/products.service.js'
 import { notifyInventoryChanged } from '../../sse/sse.manager.js'
@@ -61,6 +62,13 @@ async function maybeNotifyLowStock(product, branchId, userId) {
 
 // ─── STOCK IN ─────────────────────────────────────────────────────────────────
 
+// Stock cannot arrive on a date that has not happened yet (a typo like
+// 31 Dec instead of 1 Dec would otherwise sit in history as a future entry).
+const assertNotFutureDate = (d) => {
+  if (Number.isNaN(d.getTime())) throw { statusCode: 400, message: 'Invalid date.' }
+  if (d > istCalendar().todayEnd) throw { statusCode: 400, message: 'Stock-in date cannot be in the future.' }
+}
+
 export const stockIn = async (data, user) => {
   const { productId, branchId, purchasePrice, mrp, dealerId, sourceNote, referenceNo, date } = data
   checkBranchAccess(user, branchId)
@@ -80,6 +88,7 @@ export const stockIn = async (data, user) => {
   }
 
   const stockDate = date ? new Date(date) : new Date()
+  assertNotFutureDate(stockDate)
 
   const result = await prisma.$transaction(async (tx) => {
     const stockInRecord = await tx.stockIn.create({
@@ -167,6 +176,7 @@ export const updateStockIn = async (id, data, user) => {
   const price = purchasePrice !== undefined && purchasePrice !== '' ? parsePrice(purchasePrice, 'Purchase price') : existing.purchasePrice
   const qtyDiff = newQty - existing.quantity
   const newDate = date ? new Date(date) : existing.date
+  if (date) assertNotFutureDate(newDate)
 
   const result = await prisma.$transaction(async (tx) => {
     await lockUnchanged(tx, 'stockIn', id, existing.quantity, async () =>
