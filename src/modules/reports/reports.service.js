@@ -165,7 +165,11 @@ const totalRevenue = allInvoices.reduce((sum, inv) => sum + inv.totalAmount, 0)
   const exGst = (invs) => invs.reduce((sum, inv) => sum + inv.totalAmount - (inv.gstAmount || 0), 0)
   const allCost = costOf(allStockOuts)
   const monthCost = costOf(monthSales)
-  const totalProfit = exGst(allInvoices) - allCost.cogs - totalExpense
+  // All-time profit, as the owner wants it: total revenue − total expenses
+  // (every expense, supplier payments included). This-month profit below keeps
+  // the purchase-cost method.
+  const allExpenses = totalExp.operating + totalExp.supplier
+  const totalProfit = totalRevenue - allExpenses
   const monthProfit  = exGst(monthInvoices) - monthCost.cogs - monthExpense
 
   // Both stock values are computed from the live branch stock (currentStock), so
@@ -207,7 +211,7 @@ monthSales: { amount: monthSalesAmount, count: monthSalesInvoiceIds.size },
     // everywhere else) — they are not even sent to staff.
     ...(canSeeCost && {
       totalStockValuePurchase,
-      totalExpense,
+      totalExpense: allExpenses,
       monthExpense,
       totalProfit,
       monthProfit,
