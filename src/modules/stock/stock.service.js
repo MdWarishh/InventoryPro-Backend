@@ -487,7 +487,7 @@ async function attachMovedPurchaseSerials(items) {
   }
 }
 
-export const getStockHistory = async (user, { type, page = 1, limit = 20, branchId, productId, startDate, endDate } = {}) => {
+export const getStockHistory = async (user, { type, page = 1, limit = 20, branchId, productId, startDate, endDate, paidOnly } = {}) => {
   const skip = (page - 1) * limit
   const branchFilter = user.role === 'SUPER_ADMIN' ? (branchId ? { branchId } : {}) : { branchId: user.branchId }
   const dateFilter = {}
@@ -519,7 +519,8 @@ export const getStockHistory = async (user, { type, page = 1, limit = 20, branch
   }
 
   // type === 'out'
-  const where = { ...baseWhere, invoiceId: { not: null } }
+  // Sales page passes paidOnly: a DUE invoice has moved stock but is not a sale until paid.
+  const where = { ...baseWhere, invoiceId: { not: null }, ...(String(paidOnly) === 'true' && { invoice: { status: 'PAID' } }) }
   const [rawItems, total] = await Promise.all([
     prisma.stockOut.findMany({
       where, skip, take: Number(limit),

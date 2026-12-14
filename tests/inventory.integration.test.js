@@ -1173,3 +1173,15 @@ test('dealer due invoice: dealer stock goes, dealer revenue waits for payment', 
   sum = await dealers.getDealerStockSummary(d)
   assert.equal(sum.monthlySaleAmount, 2000)
 })
+
+test('sales page list (paidOnly) hides due invoice lines; stock history keeps them', async () => {
+  const b = await prisma.branch.create({ data: { name: 'Sales List Branch', code: 'SL' } })
+  const admin = await prisma.user.create({ data: { name: 'adminSL', email: 'adminSL@t.local', password: 'x', role: 'BRANCH_ADMIN', branchId: b.id }, include: { permissions: true } })
+  const p = await products.createProduct({ name: 'SL Item', sku: sku(), hasSerialNumbers: false }, admin)
+  await stock.stockIn({ productId: p.id, branchId: b.id, quantity: 2, purchasePrice: 10 }, admin)
+  const due = await invoices.createInvoice({ branchId: b.id, customerName: 'D', status: 'DUE', items: [{ productId: p.id, quantity: 1, sellingPrice: 50 }] }, admin)
+  assert.equal((await stock.getStockHistory(admin, { type: 'out', branchId: b.id })).items.length, 1)
+  assert.equal((await stock.getStockHistory(admin, { type: 'out', branchId: b.id, paidOnly: 'true' })).items.length, 0)
+  await invoices.setInvoiceStatus(due.id, 'PAID', admin)
+  assert.equal((await stock.getStockHistory(admin, { type: 'out', branchId: b.id, paidOnly: 'true' })).items.length, 1)
+})
