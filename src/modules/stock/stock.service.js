@@ -530,6 +530,7 @@ export const getStockHistory = async (user, { type, page = 1, limit = 20, branch
           select: {
             id: true,
             invoiceNumber: true,
+            status: true,
             dealer: { select: { id: true, name: true, phone: true } },
             dealerSerials: { select: { id: true, serialNumber: true, productId: true } },
           },

@@ -413,13 +413,17 @@ test('expense history shows old records; end date is inclusive; delete is audite
 })
 
 // ── Issue 08 — Excel export respects branch + cost visibility ────────────────
-test('invoice Excel export: branch-scoped, cost hidden from staff, payment "Not tracked"', async () => {
+test('invoice Excel export: branch-scoped, cost hidden from staff, real payment status', async () => {
   const { workbook: wbAdmin, count } = await invoices.exportInvoicesExcel(ctx.adminA, {})
   assert.ok(count > 0)
   const header = wbAdmin.getWorksheet('Line Items').getRow(1).values
   assert.ok(header.includes('Purchase Price'))
   assert.ok(wbAdmin.getWorksheet('Invoices').getRow(1).values.includes('Due Date'))
-  assert.equal(wbAdmin.getWorksheet('Invoices').getRow(2).getCell('paid').value, 'Not tracked')
+  const r2 = wbAdmin.getWorksheet('Invoices').getRow(2)
+  assert.equal(r2.getCell('status').value, 'Paid')
+  assert.equal(r2.getCell('type').value, 'Tax Invoice')
+  assert.equal(r2.getCell('paid').value, r2.getCell('total').value)
+  assert.equal(r2.getCell('balance').value, 0)
   const branchCol = wbAdmin.getWorksheet('Invoices').getColumn('branch').values.slice(2)
   assert.ok(branchCol.every(v => v === 'Branch A'), 'only own branch')
 
@@ -1060,4 +1064,112 @@ test('one hearing aid cannot be stocked under two product names', async () => {
 // ── Final invariant — no negative stock anywhere ─────────────────────────────
 test('invariant: no ProductStock row is negative', async () => {
   assert.equal(await prisma.productStock.count({ where: { currentStock: { lt: 0 } } }), 0)
+})
+
+test('invoice type and status: draft moves nothing, due moves stock but not revenue, paid counts', async () => {
+  const b = await prisma.branch.create({ data: { name: 'Status Branch', code: 'ST' } })
+  const admin = await prisma.user.create({ data: { name: 'adminST', email: 'adminST@t.local', password: 'x', role: 'BRANCH_ADMIN', branchId: b.id }, include: { permissions: true } })
+  const staff = await prisma.user.create({ data: { name: 'staffST', email: 'staffST@t.local', password: 'x', role: 'STAFF', branchId: b.id }, include: { permissions: true } })
+  const p = await products.createProduct({ name: 'StatusAid', sku: sku(), hasSerialNumbers: true }, admin)
+  await stock.stockIn({ productId: p.id, branchId: b.id, quantity: 3, purchasePrice: 1000, mrp: 3000, serialNumbers: ['ST-1', 'ST-2', 'ST-3'] }, admin)
+  const sn = async (s) => prisma.serialNumber.findFirst({ where: { serialNumber: s, productId: p.id } })
+
+  // existing behaviour unchanged: default = Tax Invoice, Paid
+  const paid = await invoices.createInvoice({ branchId: b.id, customerName: 'P', items: [{ productId: p.id, quantity: 1, sellingPrice: 2000, gstRate: 5, serialNumberIds: [(await sn('ST-1')).id] }] }, admin)
+  assert.equal(paid.invoiceType, 'TAX_INVOICE'); assert.equal(paid.status, 'PAID')
+  assert.equal(paid.gstAmount, 100)
+
+  // DRAFT: no stock, no serial, no real number
+  const s2 = await sn('ST-2')
+  const draft = await invoices.createInvoice({ branchId: b.id, customerName: 'D', status: 'DRAFT', invoiceType: 'BILL_OF_SUPPLY',
+    items: [{ productId: p.id, quantity: 1, sellingPrice: 2500, gstRate: 18, serialNumberIds: [s2.id] }] }, admin)
+  assert.equal(draft.status, 'DRAFT'); assert.match(draft.invoiceNumber, /^DRAFT-/)
+  assert.equal(draft.gstAmount, 0, 'bill of supply charges no GST'); assert.equal(draft.totalAmount, 2500)
+  assert.equal(draft.stockOuts.length, 1, 'draft shows its saved lines')
+  assert.deepEqual(draft.stockOuts[0].serialNumbers.map(x => x.serialNumber), ['ST-2'])
+  assert.equal(await qty(p.id, b.id), 2, 'draft took no stock')
+  assert.equal((await sn('ST-2')).status, 'AVAILABLE')
+  assert.equal(await prisma.stockOut.count({ where: { invoiceId: draft.id } }), 0)
+  const list = await invoices.getAllInvoices(admin, { branchId: b.id, status: 'DRAFT' })
+  assert.deepEqual(list.invoices.map(i => i.id), [draft.id])
+
+  // edit the draft (still a draft) → nothing moves
+  const edited = await invoices.updateInvoice(draft.id, { customerName: 'D2', invoiceNumber: draft.invoiceNumber,
+    items: [{ productId: p.id, quantity: 1, sellingPrice: 2600, serialNumberIds: [s2.id] }] }, admin)
+  assert.equal(edited.customerName, 'D2'); assert.equal(edited.totalAmount, 2600); assert.equal(edited.status, 'DRAFT')
+  assert.equal(await qty(p.id, b.id), 2)
+
+  let dash = await reports.getDashboardStats(admin, b.id)
+  assert.equal(dash.totalRevenue, paid.totalAmount, 'draft is not revenue')
+
+  // finalise the draft as DUE → stock out now, a real number, still no revenue
+  const due = await invoices.setInvoiceStatus(draft.id, 'DUE', staff)
+  assert.equal(due.status, 'DUE'); assert.doesNotMatch(due.invoiceNumber, /^DRAFT-/)
+  assert.equal(due.invoiceType, 'BILL_OF_SUPPLY'); assert.equal(due.gstAmount, 0)
+  assert.equal(await qty(p.id, b.id), 1, 'due invoice takes the stock')
+  assert.equal((await sn('ST-2')).status, 'SOLD')
+  dash = await reports.getDashboardStats(admin, b.id)
+  assert.equal(dash.totalRevenue, paid.totalAmount, 'due is not revenue yet')
+  assert.equal(dash.monthProfit, paid.totalAmount - paid.gstAmount - 1000)
+  let sales = await reports.getSalesReport(admin, { branchId: b.id })
+  assert.equal(sales.summary.totalRevenue, paid.totalAmount)
+  const now = new Date(Date.now() + 5.5 * 3600e3)
+  const g1 = await reports.getGSTReport(admin, { branchId: b.id, month: now.getUTCMonth() + 1, year: now.getUTCFullYear(), type: 'gstr1' })
+  assert.ok(g1.some(x => x.invoiceNumber === due.invoiceNumber), 'GST report lists issued due invoices')
+
+  // a saved invoice never goes back to draft; staff cannot undo a payment
+  await expectReject(invoices.setInvoiceStatus(due.id, 'DRAFT', admin), /cannot go back to draft/)
+  await expectReject(invoices.updateInvoice(due.id, { status: 'DRAFT', items: [] }, admin), /cannot go back to draft/)
+
+  // mark paid → counts now
+  const nowPaid = await invoices.setInvoiceStatus(due.id, 'PAID', staff)
+  assert.equal(nowPaid.status, 'PAID'); assert.ok(nowPaid.paidAt)
+  assert.equal(await qty(p.id, b.id), 1, 'marking paid does not move stock')
+  dash = await reports.getDashboardStats(admin, b.id)
+  assert.equal(dash.totalRevenue, paid.totalAmount + 2600)
+  sales = await reports.getSalesReport(admin, { branchId: b.id })
+  assert.equal(sales.summary.totalRevenue, paid.totalAmount + 2600)
+  await expectReject(invoices.setInvoiceStatus(due.id, 'DUE', staff), /Only an admin/)
+  assert.equal((await invoices.setInvoiceStatus(due.id, 'DUE', admin)).status, 'DUE')
+
+  // edit a DUE invoice: stock unchanged, status kept unless sent
+  const ed = await invoices.updateInvoice(due.id, { customerName: 'D3', items: [{ productId: p.id, quantity: 1, sellingPrice: 2600, serialNumberIds: [s2.id] }] }, admin)
+  assert.equal(ed.status, 'DUE'); assert.equal(ed.invoiceType, 'BILL_OF_SUPPLY'); assert.equal(await qty(p.id, b.id), 1)
+
+  // deleting a draft touches no stock
+  const d2 = await invoices.createInvoice({ branchId: b.id, customerName: 'X', status: 'DRAFT', items: [{ productId: p.id, quantity: 1, sellingPrice: 1, serialNumberIds: [(await sn('ST-3')).id] }] }, admin)
+  await invoices.deleteInvoice(d2.id, admin)
+  assert.equal(await qty(p.id, b.id), 1); assert.equal((await sn('ST-3')).status, 'AVAILABLE')
+  await expectReject(invoices.createInvoice({ branchId: b.id, customerName: 'X', status: 'MAYBE', items: [] }, admin), /Paid, Due or Draft/)
+})
+
+test('dealer due invoice: dealer stock goes, dealer revenue waits for payment', async () => {
+  const b = await prisma.branch.create({ data: { name: 'Dealer Due Branch', code: 'DD' } })
+  const admin = await prisma.user.create({ data: { name: 'adminDD', email: 'adminDD@t.local', password: 'x', role: 'BRANCH_ADMIN', branchId: b.id }, include: { permissions: true } })
+  const p = await products.createProduct({ name: 'DealerDueAid', sku: sku(), hasSerialNumbers: true }, admin)
+  await stock.stockIn({ productId: p.id, branchId: b.id, quantity: 2, purchasePrice: 1000, mrp: 3000, serialNumbers: ['DD-1', 'DD-2'] }, admin)
+  const d = (await prisma.dealer.create({ data: { name: 'Due Dealer', branchId: b.id } })).id
+  const s1 = await prisma.serialNumber.findFirst({ where: { serialNumber: 'DD-1', productId: p.id } })
+  await dealers.createDealerStockIn(d, { productId: p.id, branchId: b.id, quantity: 1, costPrice: 1000, serialNumberIds: [s1.id] }, admin.id)
+  const inHand = async () => (await dealers.getDealerAssignedProducts(d)).products.find(x => x.productId === p.id)?.quantity ?? 0
+
+  const draft = await invoices.createInvoice({ branchId: b.id, customerName: 'Pt', dealerId: d, status: 'DRAFT',
+    items: [{ productId: p.id, quantity: 1, sellingPrice: 2000, serialNumberIds: [s1.id] }] }, admin)
+  assert.equal(await inHand(), 1, 'draft leaves the unit with the dealer')
+  assert.deepEqual(draft.dealerSerials.map(x => x.serialNumber), ['DD-1'])
+
+  const due = await invoices.setInvoiceStatus(draft.id, 'DUE', admin)
+  assert.equal(await inHand(), 0, 'due: unit is sold from the dealer')
+  assert.equal(await qty(p.id, b.id), 1, 'branch stock not touched twice')
+  let st = await dealers.getDealerSalesStats(d)
+  assert.equal(st.totalRevenueThisMonth, 0)
+  let sum = await dealers.getDealerStockSummary(d)
+  assert.equal(sum.summary.find(x => x.product?.id === p.id).totalSoldQty, 1, 'quantity sold still counts')
+  assert.equal(sum.monthlySaleAmount, 0)
+
+  await invoices.setInvoiceStatus(due.id, 'PAID', admin)
+  st = await dealers.getDealerSalesStats(d)
+  assert.equal(st.totalRevenueThisMonth, 2000)
+  sum = await dealers.getDealerStockSummary(d)
+  assert.equal(sum.monthlySaleAmount, 2000)
 })

@@ -42,7 +42,8 @@ const getDealerHistFilter = (user, branchId) => {
 
 export const getDashboardStats = async (user, branchId) => {
   const filter = getBranchFilter(user, branchId)
-  const invoiceFilter = { ...filter, invoiceId: { not: null } }   // ✅ NEW
+  // Revenue/profit count only PAID invoices (a DUE invoice moves stock but is not income yet).
+  const invoiceFilter = { ...filter, invoiceId: { not: null }, invoice: { status: 'PAID' } }
   // Clinic calendar (IST), independent of the server's time zone.
   const { todayStart: startOfToday, monthStart: startOfMonth } = istCalendar()
 
@@ -227,6 +228,7 @@ monthSales: { amount: monthSalesAmount, count: monthSalesInvoiceIds.size },
 export const getSalesReport = async (user, { branchId, startDate, endDate, groupBy = 'day' } = {}) => {
   const filter = getBranchFilter(user, branchId)
   filter.invoiceId = { not: null }
+  filter.invoice = { status: 'PAID' } // due/draft invoices are not sales until paid
   const dateFilter = {}
   if (startDate) dateFilter.gte = startOfDayFromInput(startDate)
   if (endDate) dateFilter.lte = endOfDayFromInput(endDate)
@@ -387,7 +389,7 @@ export const getAllBranchesReport = async (user, { startDate, endDate } = {}) =>
     branches.map(async (branch) => {
       // ✅ FIX — aggregate hataya, findMany + reduce (quantity × price sahi calculate karne ke liye)
       const [salesRows, purchaseRowsRaw, historicalIn, stockData] = await Promise.all([
-       prisma.stockOut.findMany({ where: { branchId: branch.id, invoiceId: { not: null }, ...dateFilter }, select: { sellingPrice: true, quantity: true, invoiceId: true } }),
+       prisma.stockOut.findMany({ where: { branchId: branch.id, invoiceId: { not: null }, invoice: { status: 'PAID' }, ...dateFilter }, select: { sellingPrice: true, quantity: true, invoiceId: true } }),
         prisma.stockIn.findMany({ where: { branchId: branch.id, origin: 'PURCHASE', ...dateFilter }, select: { id: true, dealerId: true, purchasePrice: true, quantity: true } }), // ✅ origin filter
         prisma.dealerHistoricalStock.findMany({
           where: { type: 'IN', dealer: { branchId: branch.id }, ...dateFilter },

@@ -9,7 +9,7 @@ const branchWhere = (user, branchId) => {
 
 // ─── Monthly Revenue (last N months) ─────────────────────────────────────────
 export const getMonthlyRevenue = async (user, { months = 6, branchId } = {}) => {
-  const where = { ...branchWhere(user, branchId), invoiceId: { not: null } } // ✅ FIX
+  const where = { ...branchWhere(user, branchId), invoiceId: { not: null }, invoice: { status: 'PAID' } } // sales = PAID invoices only
 
   const records = await prisma.stockOut.findMany({
     where: {
@@ -52,7 +52,7 @@ export const getMonthlyRevenue = async (user, { months = 6, branchId } = {}) => 
 
 // ─── Yearly Revenue (last N years) ───────────────────────────────────────────
 export const getYearlyRevenue = async (user, { years = 3, branchId } = {}) => {
-  const where = { ...branchWhere(user, branchId), invoiceId: { not: null } } // ✅ FIX
+  const where = { ...branchWhere(user, branchId), invoiceId: { not: null }, invoice: { status: 'PAID' } } // sales = PAID invoices only
 
   const records = await prisma.stockOut.findMany({
     where: {
@@ -90,7 +90,7 @@ export const getYearlyRevenue = async (user, { years = 3, branchId } = {}) => {
 export const getBreakdown = async (user, { branchId, startDate, endDate } = {}) => {
   const where = {
     ...branchWhere(user, branchId),
-    invoiceId: { not: null },   // ✅ FIX
+    invoiceId: { not: null }, invoice: { status: 'PAID' }, // sales = PAID invoices only
     ...(startDate || endDate
       ? { date: { ...(startDate && { gte: startOfDayFromInput(startDate) }), ...(endDate && { lte: endOfDayFromInput(endDate) }) } }
       : {}),
@@ -144,7 +144,7 @@ export const getBreakdown = async (user, { branchId, startDate, endDate } = {}) 
 export const getSummary = async (user, { branchId, startDate, endDate } = {}) => {
   const where = {
     ...branchWhere(user, branchId),
-    invoiceId: { not: null },   // ✅ FIX
+    invoiceId: { not: null }, invoice: { status: 'PAID' }, // sales = PAID invoices only
     ...(startDate || endDate
       ? { date: { ...(startDate && { gte: startOfDayFromInput(startDate) }), ...(endDate && { lte: endOfDayFromInput(endDate) }) } }
       : {}),

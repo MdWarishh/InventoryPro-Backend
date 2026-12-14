@@ -1,5 +1,6 @@
 import ExcelJS from 'exceljs'
 import prisma from '../../config/db.js'
+import { Prisma } from '@prisma/client'
 import { generateInvoiceNumber, resetInvoiceCounter } from '../../utils/generateInvoiceNo.js'
 import {
   decrementBranchStock, incrementBranchStock, lockKey, lockRow, getEffectivePurchasePrice,
@@ -52,7 +53,7 @@ function resolveDates(date, dueDate, fallbackDate) {
 const normaliseProductName = (s) => String(s ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '')
 
 /** Validate items and compute totals. Products are looked up once (no N+1). */
-async function buildProcessedItems(items) {
+async function buildProcessedItems(items, { billOfSupply = false } = {}) {
   if (!Array.isArray(items) || items.length === 0) {
     throw { statusCode: 400, message: 'Invoice must have at least one item.' }
   }
@@ -88,9 +89,12 @@ async function buildProcessedItems(items) {
       throw { statusCode: 400, message: `Row ${index + 1}: product name is required.` }
     }
 
-    const gstRate = item.gstRate !== undefined && item.gstRate !== null
-      ? Number(item.gstRate)
-      : (product ? product.gstRate : 0)
+    // A bill of supply carries no GST at all, whatever the product's rate.
+    const gstRate = billOfSupply ? 0
+      : item.gstRate !== undefined && item.gstRate !== null
+        ? Number(item.gstRate)
+        : (product ? product.gstRate : 0)
+    if (!Number.isFinite(gstRate) || gstRate < 0) throw { statusCode: 400, message: `Row ${index + 1}: invalid GST rate.` }
     const itemTotal = sellingPrice * quantity
     subtotal += itemTotal
     gstAmount += itemTotal * (gstRate / 100)
@@ -99,6 +103,38 @@ async function buildProcessedItems(items) {
 
   return { processedItems, subtotal, gstAmount }
 }
+
+// ── Invoice type and payment status ─────────────────────────────────────────
+// PAID  → stock out, counted in revenue/profit (every invoice before this feature).
+// DUE   → stock out, NOT counted in revenue until it is marked paid.
+// DRAFT → nothing happens to stock; items are kept in draftItems until finalised.
+const INVOICE_TYPES = ['TAX_INVOICE', 'BILL_OF_SUPPLY']
+const INVOICE_STATUSES = ['PAID', 'DUE', 'DRAFT']
+const resolveType = (v, fallback = 'TAX_INVOICE') => {
+  if (v === undefined || v === null || v === '') return fallback
+  const t = String(v).trim().toUpperCase()
+  if (!INVOICE_TYPES.includes(t)) throw { statusCode: 400, message: 'Invoice type must be Tax Invoice or Bill of Supply.' }
+  return t
+}
+const resolveStatus = (v, fallback = 'PAID') => {
+  if (v === undefined || v === null || v === '') return fallback
+  const st = String(v).trim().toUpperCase()
+  if (!INVOICE_STATUSES.includes(st)) throw { statusCode: 400, message: 'Status must be Paid, Due or Draft.' }
+  return st
+}
+const draftNumber = () => `DRAFT-${Date.now().toString(36).toUpperCase()}${Math.random().toString(36).slice(2, 5).toUpperCase()}`
+
+/** Items as saved on a draft (only what is needed to finalise it later). */
+const toDraftItems = (items) => items.map(it => ({
+  productId: it.productId || null,
+  productName: it.productName ?? null,
+  description: it.description ?? null,
+  mrp: it.mrp ?? null,
+  quantity: it.quantity,
+  sellingPrice: it.sellingPrice,
+  gstRate: it.gstRate ?? null,
+  serialNumberIds: Array.isArray(it.serialNumberIds) ? it.serialNumberIds : [],
+}))
 
 // ────────────────────────────────────────────────────────────────────────────
 // CREATE
@@ -117,6 +153,8 @@ export const createInvoice = async (data, user) => {
 
   assertBranchAccess(user, branchId)
   const placeOfSupply = resolvePlaceOfSupply(data.placeOfSupplyCode)
+  const invoiceType = resolveType(data.invoiceType)
+  const status = resolveStatus(data.status)
 
   // Idempotency — a retried submit with the same key returns the original invoice
   // instead of creating a second one (and deducting stock twice).
@@ -138,13 +176,49 @@ export const createInvoice = async (data, user) => {
   await validatePaymentMode(branchId, paymentMode)
 
   const { invoiceDate, dueDate: resolvedDueDate } = resolveDates(date, dueDate)
-  const { processedItems, subtotal, gstAmount } = await buildProcessedItems(items)
+  const { processedItems, subtotal, gstAmount } = await buildProcessedItems(items, { billOfSupply: invoiceType === 'BILL_OF_SUPPLY' })
   const totalAmount = subtotal + gstAmount - Number(discount)
 
   if (customInvoiceNumber?.trim()) {
     const dup = await prisma.invoice.findFirst({ where: { invoiceNumber: customInvoiceNumber.trim() } })
     if (dup) throw { statusCode: 400, message: `Invoice number "${customInvoiceNumber}" already exists.` }
   }
+
+  // DRAFT: saved for later — no invoice number used, no stock or serial touched.
+  if (status === 'DRAFT') {
+    let draft
+    try {
+      draft = await prisma.invoice.create({
+        data: {
+          invoiceNumber: draftNumber(), branchId,
+          customerName, customerPhone, customerEmail,
+          customerAddress, customerGST,
+          subtotal, gstAmount,
+          discount: Number(discount),
+          totalAmount,
+          notes, terms,
+          paymentMode,
+          date: invoiceDate,
+          dueDate: resolvedDueDate,
+          createdBy: user.id,
+          invoiceType, status: 'DRAFT',
+          draftItems: { items: toDraftItems(processedItems), invoiceNumber: customInvoiceNumber?.trim() || null },
+          ...(clientRequestId && { clientRequestId }),
+          ...(dealerId && { dealerId }),
+          ...(labelId && { labelId }),
+          ...(placeOfSupply?.placeOfSupplyCode && placeOfSupply),
+        },
+      })
+    } catch (err) {
+      if (err?.code === 'P2002' && clientRequestId) {
+        const existing = await prisma.invoice.findUnique({ where: { clientRequestId }, select: { id: true } })
+        if (existing) return getInvoiceById(existing.id, user)
+      }
+      throw err
+    }
+    return getInvoiceById(draft.id, user)
+  }
+
   let invoice
   try {
     invoice = await prisma.$transaction(async (tx) => {
@@ -169,6 +243,8 @@ export const createInvoice = async (data, user) => {
           ...(dealerId && { dealerId }),
           ...(labelId && { labelId }),
           ...(placeOfSupply?.placeOfSupplyCode && placeOfSupply),
+          invoiceType, status,
+          paidAt: status === 'PAID' ? new Date() : null,
         },
       })
 
@@ -536,6 +612,56 @@ async function lockAndLoadInvoice(tx, id) {
 // READ
 // ────────────────────────────────────────────────────────────────────────────
 
+/**
+ * A draft has no stock-out rows yet. For viewing, printing and editing it is
+ * shown with lines built from its saved items, in the same shape as real lines
+ * (serials of a normal invoice on the line, of a dealer invoice in dealerSerials).
+ */
+async function withDraftLines(invoices) {
+  const drafts = invoices.filter(i => i.status === 'DRAFT')
+  if (!drafts.length) return invoices
+  const all = drafts.flatMap(d => d.draftItems?.items ?? [])
+  const productIds = [...new Set(all.map(i => i.productId).filter(Boolean))]
+  const serialIds = [...new Set(all.flatMap(i => i.serialNumberIds ?? []).filter(id => !String(id).startsWith('hist_')))]
+  const [products, serials] = await Promise.all([
+    productIds.length ? prisma.product.findMany({ where: { id: { in: productIds } }, include: { category: true } }) : [],
+    serialIds.length ? prisma.serialNumber.findMany({ where: { id: { in: serialIds } }, select: { id: true, serialNumber: true, productId: true, historicalStockId: true } }) : [],
+  ])
+  const productById = new Map(products.map(p => [p.id, p]))
+  const serialById = new Map(serials.map(sn => [sn.id, sn]))
+  for (const d of drafts) {
+    const items = d.draftItems?.items ?? []
+    const dealerSerials = []
+    d.stockOuts = items.map((it, i) => {
+      const ids = it.serialNumberIds ?? []
+      const real = ids.map(id => serialById.get(id)).filter(Boolean)
+      if (d.dealerId) dealerSerials.push(...real)
+      return {
+        id: `draft-${i}`,
+        invoiceId: d.id,
+        productId: it.productId,
+        product: it.productId ? (productById.get(it.productId) ?? null) : null,
+        productName: it.productName,
+        description: it.description,
+        mrp: it.mrp,
+        quantity: it.quantity,
+        sellingPrice: it.sellingPrice,
+        gstRate: it.gstRate ?? 0,
+        lineOrder: i,
+        serialNumbers: d.dealerId ? [] : real.map(sn => ({ id: sn.id, serialNumber: sn.serialNumber })),
+        // typed-in dealer lines pick past-stock serials as "hist_<recordId>_<serial>"
+        manualConsumption: ids.filter(id => String(id).startsWith('hist_')).map(id => {
+          const rest = String(id).slice(5)
+          const cut = rest.indexOf('_')
+          return { histId: rest.slice(0, cut), sn: rest.slice(cut + 1) }
+        }),
+      }
+    })
+    if (d.dealerId) d.dealerSerials = dealerSerials
+  }
+  return invoices
+}
+
 export const getInvoiceById = async (id, user) => {
   const invoice = await prisma.invoice.findUnique({
     where: { id },
@@ -558,6 +684,7 @@ export const getInvoiceById = async (id, user) => {
   })
   if (!invoice) throw { statusCode: 404, message: 'Invoice not found.' }
   assertBranchAccess(user, invoice.branchId)
+  if (invoice.status === 'DRAFT') await withDraftLines([invoice])
 
   const branch = await prisma.branch.findUnique({
     where: { id: invoice.branchId },
@@ -580,13 +707,15 @@ function stripCostForUser(invoice, user) {
   }
 }
 
-function buildInvoiceWhere(user, { branchId, startDate, endDate, search, dealerId, labelId } = {}) {
+function buildInvoiceWhere(user, { branchId, startDate, endDate, search, dealerId, labelId, status, invoiceType } = {}) {
   const where = {}
   if (user.role !== 'SUPER_ADMIN') where.branchId = user.branchId
   else if (branchId) where.branchId = branchId
 
   if (dealerId) where.dealerId = dealerId
   if (labelId) where.labelId = labelId
+  if (status && INVOICE_STATUSES.includes(String(status).toUpperCase())) where.status = String(status).toUpperCase()
+  if (invoiceType && INVOICE_TYPES.includes(String(invoiceType).toUpperCase())) where.invoiceType = String(invoiceType).toUpperCase()
 
   if (search) where.OR = [
     { invoiceNumber: { contains: search, mode: 'insensitive' } },
@@ -624,6 +753,7 @@ export const getAllInvoices = async (user, { page = 1, limit = 20, ...filters } 
     prisma.invoice.count({ where }),
   ])
 
+  await withDraftLines(invoices)
   return { invoices, pagination: { total, page: Number(page), limit: Number(limit), pages: Math.ceil(total / limit) } }
 }
 
@@ -638,6 +768,13 @@ export const updateInvoice = async (id, data, user) => {
   })
   if (!existing) throw { statusCode: 404, message: 'Invoice not found.' }
   assertBranchAccess(user, existing.branchId)
+
+  const invoiceType = resolveType(data.invoiceType, existing.invoiceType)
+  const newStatus = resolveStatus(data.status, existing.status)
+  if (existing.status === 'DRAFT') return updateDraft(existing, data, user, { invoiceType, newStatus })
+  if (newStatus === 'DRAFT') {
+    throw { statusCode: 400, message: 'A saved invoice cannot go back to draft (its stock is already out). Delete it instead.' }
+  }
 
   const {
     customerName, customerPhone, customerEmail,
@@ -684,7 +821,7 @@ export const updateInvoice = async (id, data, user) => {
   const { invoiceDate, dueDate: resolvedDueDate } = resolveDates(
     date, dueDate ?? (existing.dueDate ? existing.dueDate.toISOString() : null), existing.date,
   )
-  const { processedItems, subtotal, gstAmount } = await buildProcessedItems(items)
+  const { processedItems, subtotal, gstAmount } = await buildProcessedItems(items, { billOfSupply: invoiceType === 'BILL_OF_SUPPLY' })
   const totalAmount = subtotal + gstAmount - Number(discount)
 
   await prisma.$transaction(async (tx) => {
@@ -713,6 +850,9 @@ export const updateInvoice = async (id, data, user) => {
         dealerId,
         labelId,
         ...(placeOfSupply || {}),
+        invoiceType,
+        status: newStatus,
+        ...(newStatus !== existing.status && { paidAt: newStatus === 'PAID' ? new Date() : null }),
       },
     })
 
@@ -733,6 +873,133 @@ export const updateInvoice = async (id, data, user) => {
   if (existing.dealerId && existing.dealerId !== dealerId) {
     notifyInventoryChanged({ branchId, dealerId: existing.dealerId, reason: 'invoice_updated' })
   }
+  return getInvoiceById(id, user)
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// DRAFTS AND PAYMENT STATUS
+// ────────────────────────────────────────────────────────────────────────────
+
+/** Edit a draft: only the saved row changes (no stock). Finalises it if a non-draft status is sent. */
+async function updateDraft(existing, data, user, { invoiceType, newStatus }) {
+  const {
+    customerName, customerPhone, customerEmail,
+    customerAddress, customerGST, items, discount = 0,
+    notes, terms, date, dueDate, paymentMode = 'Cash',
+  } = data
+  const branchId = existing.branchId
+  const placeOfSupply = resolvePlaceOfSupply(data.placeOfSupplyCode)
+  const dealerId = data.dealerId !== undefined ? (data.dealerId || null) : (existing.dealerId || null)
+  const labelId  = data.labelId !== undefined ? (data.labelId || null) : (existing.labelId || null)
+  await validateLabel(labelId, branchId)
+  if (dealerId) {
+    const dealer = await prisma.dealer.findUnique({ where: { id: dealerId } })
+    if (!dealer) throw { statusCode: 404, message: 'Dealer not found.' }
+    if (user.role !== 'SUPER_ADMIN' && dealer.branchId && dealer.branchId !== branchId)
+      throw { statusCode: 403, message: 'This dealer belongs to a different branch.' }
+  }
+  await validatePaymentMode(branchId, paymentMode)
+  // The temporary DRAFT-… number is not a real invoice number.
+  const wanted = String(data.invoiceNumber ?? '').trim()
+  const customNumber = wanted && !wanted.startsWith('DRAFT-') ? wanted : (data.invoiceNumber === undefined ? existing.draftItems?.invoiceNumber ?? null : null)
+  if (customNumber) {
+    const dup = await prisma.invoice.findFirst({ where: { invoiceNumber: customNumber, NOT: { id: existing.id } } })
+    if (dup) throw { statusCode: 400, message: `Invoice number "${customNumber}" already exists.` }
+  }
+  const { invoiceDate, dueDate: resolvedDueDate } = resolveDates(
+    date, dueDate ?? (existing.dueDate ? existing.dueDate.toISOString() : null), existing.date,
+  )
+  const { processedItems, subtotal, gstAmount } = await buildProcessedItems(items, { billOfSupply: invoiceType === 'BILL_OF_SUPPLY' })
+  const res = await prisma.invoice.updateMany({
+    where: { id: existing.id, status: 'DRAFT' },
+    data: {
+      customerName, customerPhone, customerEmail, customerAddress,
+      customerGST: customerGST || null,
+      subtotal, gstAmount,
+      discount: Number(discount),
+      totalAmount: subtotal + gstAmount - Number(discount),
+      notes: notes || null,
+      terms: terms || null,
+      paymentMode,
+      date: invoiceDate,
+      dueDate: resolvedDueDate,
+      dealerId, labelId,
+      ...(placeOfSupply || {}),
+      invoiceType,
+      draftItems: { items: toDraftItems(processedItems), invoiceNumber: customNumber },
+    },
+  })
+  if (res.count !== 1) throw { statusCode: 409, message: 'This draft was finalised meanwhile. Reload and try again.' }
+  if (newStatus !== 'DRAFT') return finalizeDraft(existing.id, newStatus, user)
+  return getInvoiceById(existing.id, user)
+}
+
+/** Turn a draft into a real invoice (DUE or PAID): number, stock and serials happen now. */
+async function finalizeDraft(id, newStatus, user) {
+  const inv = await prisma.invoice.findUnique({ where: { id } })
+  if (!inv) throw { statusCode: 404, message: 'Invoice not found.' }
+  assertBranchAccess(user, inv.branchId)
+  if (inv.status !== 'DRAFT') throw { statusCode: 409, message: 'This invoice is not a draft any more.' }
+  const saved = inv.draftItems ?? {}
+  const { processedItems } = await buildProcessedItems(saved.items ?? [], { billOfSupply: inv.invoiceType === 'BILL_OF_SUPPLY' })
+  if (inv.dealerId) {
+    const dealer = await prisma.dealer.findUnique({ where: { id: inv.dealerId } })
+    if (!dealer?.isActive) throw { statusCode: 400, message: 'This dealer is deactivated. The draft cannot be finalised.' }
+  }
+  if (saved.invoiceNumber) {
+    const dup = await prisma.invoice.findFirst({ where: { invoiceNumber: saved.invoiceNumber, NOT: { id } } })
+    if (dup) throw { statusCode: 400, message: `Invoice number "${saved.invoiceNumber}" already exists.` }
+  }
+  await prisma.$transaction(async (tx) => {
+    const current = await lockAndLoadInvoice(tx, id)
+    if (!current || current.status !== 'DRAFT') throw { statusCode: 409, message: 'This draft was finalised meanwhile.' }
+    const generatedNumber = await generateInvoiceNumber(inv.branchId, tx)
+    await tx.invoice.update({
+      where: { id },
+      data: {
+        invoiceNumber: saved.invoiceNumber || generatedNumber,
+        status: newStatus,
+        paidAt: newStatus === 'PAID' ? new Date() : null,
+        draftItems: Prisma.DbNull,
+      },
+    })
+    await processInvoiceItems(tx, {
+      inv: { id }, processedItems, dealerId: inv.dealerId, branchId: inv.branchId,
+      customerName: inv.customerName, customerPhone: inv.customerPhone,
+      customerEmail: inv.customerEmail, customerAddress: inv.customerAddress,
+      notes: inv.notes, date: inv.date, user,
+    })
+  }, { timeout: 30000, maxWait: 10000 })
+  notifyInventoryChanged({ branchId: inv.branchId, dealerId: inv.dealerId, reason: 'invoice_created' })
+  return getInvoiceById(id, user)
+}
+
+/**
+ * Change only the payment status:
+ *   DRAFT → DUE / PAID  finalises the draft (stock goes out now)
+ *   DUE   → PAID        payment received: from now on it counts in revenue
+ *   PAID  → DUE         admins only (to correct a mistake)
+ * A saved invoice never goes back to DRAFT.
+ */
+export const setInvoiceStatus = async (id, status, user) => {
+  const newStatus = resolveStatus(status, null)
+  if (!newStatus) throw { statusCode: 400, message: 'Status is required.' }
+  const inv = await prisma.invoice.findUnique({ where: { id }, select: { id: true, branchId: true, status: true } })
+  if (!inv) throw { statusCode: 404, message: 'Invoice not found.' }
+  assertBranchAccess(user, inv.branchId)
+  if (inv.status === 'DRAFT') {
+    if (newStatus === 'DRAFT') return getInvoiceById(id, user)
+    return finalizeDraft(id, newStatus, user)
+  }
+  if (newStatus === 'DRAFT') throw { statusCode: 400, message: 'A saved invoice cannot go back to draft (its stock is already out). Delete it instead.' }
+  if (newStatus === inv.status) return getInvoiceById(id, user)
+  if (newStatus === 'DUE' && !canSeeCost(user)) throw { statusCode: 403, message: 'Only an admin can change a paid invoice back to due.' }
+  const res = await prisma.invoice.updateMany({
+    where: { id, status: inv.status },
+    data: { status: newStatus, paidAt: newStatus === 'PAID' ? new Date() : null },
+  })
+  if (res.count !== 1) throw { statusCode: 409, message: 'The invoice changed meanwhile. Reload and try again.' }
+  notifyInventoryChanged({ branchId: inv.branchId, reason: 'invoice_updated' })
   return getInvoiceById(id, user)
 }
 
@@ -853,7 +1120,8 @@ export const exportInvoicesExcel = async (user, filters = {}) => {
   const wb = new ExcelJS.Workbook()
   wb.creator = 'Inventory Management System'
   wb.created = new Date()
-  const NOT_TRACKED = 'Not tracked'
+  const TYPE_LABEL = { TAX_INVOICE: 'Tax Invoice', BILL_OF_SUPPLY: 'Bill of Supply' }
+  const STATUS_LABEL = { PAID: 'Paid', DUE: 'Due', DRAFT: 'Draft' }
   const money = '#,##0.00'
   const dateFmt = 'dd-mm-yyyy'
 
@@ -874,6 +1142,7 @@ export const exportInvoicesExcel = async (user, filters = {}) => {
     { header: 'Customer', key: 'customer', width: 26 },
     { header: 'Dealer Name', key: 'dealer', width: 22 },
     { header: 'Branch', key: 'branch', width: 18 },
+    { header: 'Invoice Type', key: 'type', width: 15 },
     { header: 'Items', key: 'items', width: 8 },
     { header: 'Subtotal', key: 'subtotal', width: 13, style: { numFmt: money } },
     { header: 'GST', key: 'gst', width: 12, style: { numFmt: money } },
@@ -889,8 +1158,11 @@ export const exportInvoicesExcel = async (user, filters = {}) => {
     s1.addRow({
       no: inv.invoiceNumber, date: inv.date, due: inv.dueDate ?? null,
       customer: inv.customerName ?? '', dealer: inv.dealer?.name ?? '', branch: branchName.get(inv.branchId) ?? '',
-      items: inv.stockOuts.length, subtotal: inv.subtotal, gst: inv.gstAmount, discount: inv.discount, total: inv.totalAmount,
-      paid: NOT_TRACKED, balance: NOT_TRACKED, status: NOT_TRACKED,
+      items: inv.status === 'DRAFT' ? (inv.draftItems?.items?.length ?? 0) : inv.stockOuts.length, subtotal: inv.subtotal, gst: inv.gstAmount, discount: inv.discount, total: inv.totalAmount,
+      type: TYPE_LABEL[inv.invoiceType] ?? 'Tax Invoice',
+      paid: inv.status === 'PAID' ? inv.totalAmount : 0,
+      balance: inv.status === 'PAID' ? 0 : inv.totalAmount,
+      status: STATUS_LABEL[inv.status] ?? 'Paid',
       mode: inv.paymentMode ?? '', label: inv.label?.name ?? '',
     })
   }
@@ -931,7 +1203,7 @@ export const exportInvoicesExcel = async (user, filters = {}) => {
         // Invoice-level values only on the first line to avoid double-counting in sums.
         discount: i === 0 ? inv.discount : null,
         total: i === 0 ? inv.totalAmount : null,
-        status: NOT_TRACKED,
+        status: STATUS_LABEL[inv.status] ?? 'Paid',
       })
     })
   }

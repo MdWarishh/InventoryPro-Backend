@@ -14,5 +14,8 @@ router.get('/export', invoicesController.exportExcel)
 router.get('/:id',    invoicesController.getById)
 router.put('/:id',    isAdminOrAbove, invoicesController.update)
 router.patch('/bulk-label', isAdminOrAbove, invoicesController.bulkAssignLabel)
+// Paid / Due / finalise a draft. Anyone who can create invoices may record a payment;
+// turning a paid invoice back to due is checked for admin in the service.
+router.patch('/:id/status', invoicesController.setStatus)
 router.delete('/:id', isAdminOrAbove, invoicesController.remove)
 export default router

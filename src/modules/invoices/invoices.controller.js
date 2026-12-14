@@ -55,3 +55,8 @@ export const exportExcel = async (req, res) => {
   await workbook.xlsx.write(res)
   res.end()
 }
+
+export const setStatus = async (req, res) => {
+  const invoice = await invoicesService.setInvoiceStatus(req.params.id, req.body?.status, req.user)
+  sendSuccess(res, invoice, 'Invoice status updated.')
+}

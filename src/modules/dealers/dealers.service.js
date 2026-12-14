@@ -55,7 +55,7 @@ export const getAllDealers = async ({ page = 1, limit = 20, search, branchId } =
     loadClassifiedDealerStockIns(prisma, { dealerId: { in: dealerIds } }),
     prisma.stockOut.findMany({
       where: { invoice: { dealerId: { in: dealerIds } } },
-      select: { productId: true, productName: true, quantity: true, sellingPrice: true, invoice: { select: { dealerId: true } } },
+      select: { productId: true, productName: true, quantity: true, sellingPrice: true, invoice: { select: { dealerId: true, status: true } } },
     }),
     // ✅ Historical ab sirf type: IN — OUT concept hata diya gaya hai
     prisma.dealerHistoricalStock.findMany({
@@ -101,6 +101,8 @@ for (const so of dealerInvoiceStockOuts) {
   if (!dId) continue
   const f = ensureFinance(dId)
   f.saleQty += so.quantity
+  // DUE invoice: stock is out, but revenue/profit count only once it is marked PAID
+  if (so.invoice.status && so.invoice.status !== 'PAID') continue
   f.saleRevenue += so.sellingPrice * so.quantity
   const pc = productCostMap[costKey(dId, so.productId, so.productName)] // ✅ productName fallback
   const avgCostPerUnit = pc && pc.qty > 0 ? pc.cost / pc.qty : 0
@@ -365,7 +367,7 @@ export const getDealerStockInHistory = async (dealerId, { page = 1, limit = 20, 
   const [allStockIns, allHistoricalIns, monthInvoiceStockOuts] = await Promise.all([
     loadClassifiedDealerStockIns(prisma, { dealerId }),
     prisma.dealerHistoricalStock.findMany({ where: { dealerId, type: 'IN' }, select: { quantity: true, mrp: true, serialNumbers: true, date: true } }),
-    prisma.stockOut.findMany({ where: { invoice: { dealerId }, date: { gte: monthStart, lte: monthEnd } }, select: { quantity: true, sellingPrice: true } }),
+    prisma.stockOut.findMany({ where: { invoice: { dealerId, status: 'PAID' }, date: { gte: monthStart, lte: monthEnd } }, select: { quantity: true, sellingPrice: true } }),
   ])
 
   const realStockIns = allStockIns.filter(si => si.kind === 'GIVEN')
@@ -413,9 +415,10 @@ export const getDealerStockSummary = async (dealerId) => {
       select: {
         productId: true, productName: true, quantity: true, sellingPrice: true, date: true,
         product: { select: { id: true, name: true, sku: true, hasSerialNumbers: true } },
+        invoice: { select: { status: true } },
       },
     }),
-    prisma.invoice.findMany({ where: { dealerId }, select: { totalAmount: true } }),
+    prisma.invoice.findMany({ where: { dealerId, status: 'PAID' }, select: { totalAmount: true } }),
   ])
 
   const map = new Map()
@@ -478,6 +481,7 @@ export const getDealerStockSummary = async (dealerId) => {
   })
 
   const monthlySaleAmount = invoiceStockOuts
+    .filter(so => (so.invoice?.status ?? 'PAID') === 'PAID')
     .filter(so => so.date && new Date(so.date) >= monthStart && new Date(so.date) <= monthEnd)
     .reduce((sum, so) => sum + (so.sellingPrice || 0) * so.quantity, 0)
 
@@ -1408,7 +1412,7 @@ export const getDealerGraphData = async (dealerId) => {
   const [stockIns, invoiceStockOuts, historical] = await Promise.all([
     loadClassifiedDealerStockIns(prisma, { dealerId }),
     prisma.stockOut.findMany({
-      where: { invoice: { dealerId } },
+      where: { invoice: { dealerId, status: 'PAID' } }, // revenue/profit: only PAID invoices
       select: { productId: true, productName: true, quantity: true, sellingPrice: true, date: true }, // ✅ productName add kiya
     }),
     prisma.dealerHistoricalStock.findMany({
@@ -1555,9 +1559,9 @@ export const getDealerSalesStats = async (dealerId) => {
   const { monthStart, monthEnd } = istCalendar()
 
   const [monthInvoices, monthInvoiceStockOuts] = await Promise.all([
-    prisma.invoice.findMany({ where: { dealerId, date: { gte: monthStart, lte: monthEnd } }, select: { totalAmount: true } }),
+    prisma.invoice.findMany({ where: { dealerId, status: 'PAID', date: { gte: monthStart, lte: monthEnd } }, select: { totalAmount: true } }),
     prisma.stockOut.findMany({
-      where: { invoice: { dealerId }, date: { gte: monthStart, lte: monthEnd } },
+      where: { invoice: { dealerId, status: 'PAID' }, date: { gte: monthStart, lte: monthEnd } },
       select: { quantity: true, sellingPrice: true },
     }),
   ])

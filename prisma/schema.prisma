@@ -458,7 +458,16 @@ model Invoice {
   // default from Invoice Settings.
   placeOfSupply     String?
   placeOfSupplyCode String?
+  // "TAX_INVOICE" or "BILL_OF_SUPPLY" (no GST on a bill of supply). Old rows = TAX_INVOICE.
+  invoiceType       String    @default("TAX_INVOICE")
+  // "PAID": stock out + counted in revenue. "DUE": stock out, NOT in revenue until
+  // marked paid. "DRAFT": nothing happens to stock; items wait in draftItems.
+  // Old rows = PAID, so every existing number stays the same.
+  status            String    @default("PAID")
+  paidAt            DateTime?
+  draftItems        Json?
 
+  @@index([status])
   @@unique([invoiceNumber, branchId])
   @@map("invoices")
 }
