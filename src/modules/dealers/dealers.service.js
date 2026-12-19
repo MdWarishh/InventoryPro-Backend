@@ -725,11 +725,13 @@ export const getDealerInvoiceById = async (dealerId, invoiceId) => {
 
 // ─── MAIN INVOICES LINKED TO DEALER ───────────────────────────────────────────
 
-export const getDealerMainInvoices = async (dealerId, { page = 1, limit = 20, startDate, endDate } = {}) => {
+export const getDealerMainInvoices = async (dealerId, { page = 1, limit = 20, startDate, endDate, status } = {}) => {
   const dealer = await prisma.dealer.findUnique({ where: { id: dealerId } })
   if (!dealer) throw { statusCode: 404, message: 'Dealer not found.' }
 
   const where = { dealerId }
+  const st = String(status ?? '').toUpperCase()
+  if (['PAID', 'DUE', 'DRAFT'].includes(st)) where.status = st
   if (startDate || endDate) {
     where.date = {}
     if (startDate) where.date.gte = startOfDayFromInput(startDate)
@@ -847,9 +849,10 @@ export const getDealersOverviewStats = async (branchId) => {
   // Single source of truth for dealer inventory (same as invoice validation).
   const { balances, stockIns, hist, stockOuts } = await getDealerBalances(prisma, dealerCond)
 
-  // ── Revenue — invoices only ──
-  const totalWholesaleRevenue = stockOuts.reduce((sum, so) => sum + so.sellingPrice * so.quantity, 0)
-  const totalSaleThisMonth = stockOuts.filter(so => inMonth(so.date)).reduce((sum, so) => sum + so.sellingPrice * so.quantity, 0)
+  // ── Revenue — PAID invoices only (a DUE invoice moved stock but is not income yet) ──
+  const paidStockOuts = stockOuts.filter(so => (so.invoice?.status ?? 'PAID') === 'PAID')
+  const totalWholesaleRevenue = paidStockOuts.reduce((sum, so) => sum + so.sellingPrice * so.quantity, 0)
+  const totalSaleThisMonth = paidStockOuts.filter(so => inMonth(so.date)).reduce((sum, so) => sum + so.sellingPrice * so.quantity, 0)
 
   // ── COGS — weighted-average cost of units actually given to the dealer ──
   const productCostMap = new Map()
@@ -867,7 +870,7 @@ export const getDealersOverviewStats = async (branchId) => {
     addCost(h.dealerId, h.productId, qty, (h.purchasePrice || 0) * qty)
   }
   let totalCOGS = 0
-  for (const so of stockOuts) {
+  for (const so of paidStockOuts) {
     const dId = so.invoice?.dealerId
     if (!dId || !so.productId) continue
     const pc = productCostMap.get(`${dId}::${so.productId}`)
@@ -885,7 +888,16 @@ export const getDealersOverviewStats = async (branchId) => {
     }
   }
 
-  return { totalWholesaleRevenue, totalSaleThisMonth, allProfit, productsInHand, lowStockItems }
+  // ── Total due: unpaid (DUE) invoices of every dealer in scope, new dealers included ──
+  const dueAgg = await prisma.invoice.aggregate({
+    where: { status: 'DUE', dealerId: { not: null }, ...(branchId && { dealer: { branchId } }) },
+    _sum: { totalAmount: true },
+    _count: { id: true },
+  })
+  const totalDueAmount = dueAgg._sum.totalAmount ?? 0
+  const dueInvoiceCount = dueAgg._count.id ?? 0
+
+  return { totalWholesaleRevenue, totalSaleThisMonth, allProfit, productsInHand, lowStockItems, totalDueAmount, dueInvoiceCount }
 }
 
 // ─── DEALER HISTORICAL STOCK (Add Past Stock) — ab SIRF type: IN allowed ─────

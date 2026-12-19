@@ -487,7 +487,60 @@ async function attachMovedPurchaseSerials(items) {
   }
 }
 
-export const getStockHistory = async (user, { type, page = 1, limit = 20, branchId, productId, startDate, endDate, paidOnly } = {}) => {
+/**
+ * Stock In / Out history search: by serial number or by model (product name / SKU).
+ * Serials match anywhere in the number (so one half of a pair finds it).
+ */
+async function historySearchWhere(type, search) {
+  const q = String(search ?? '').trim()
+  if (!q) return null
+  const ci = { contains: q, mode: 'insensitive' }
+  const model = [{ product: { name: ci } }, { product: { sku: ci } }]
+  if (type === 'in') {
+    // Serials made with this purchase but no longer linked to it (moved to a dealer,
+    // sold, …) belong to the purchase record created just before them.
+    // Same rule as attachMovedPurchaseSerials (the Stock In "View").
+    const loose = await prisma.serialNumber.findMany({
+      where: {
+        serialNumber: ci,
+        OR: [
+          { stockInId: null, historicalStockId: null },
+          { stockIn: { dealerId: { not: null }, origin: { in: ['DEALER_SUPPLY', 'SALES_RETURN'] } } },
+        ],
+      },
+      select: { productId: true, createdAt: true },
+      take: 200,
+    })
+    return {
+      OR: [
+        ...model,
+        { serialNumbers: { some: { serialNumber: ci } } },
+        ...loose.map(sn => ({
+          productId: sn.productId,
+          origin: 'PURCHASE',
+          createdAt: { gte: new Date(sn.createdAt.getTime() - SERIAL_LINK_WINDOW_MS), lte: new Date(sn.createdAt.getTime() + 1000) },
+        })),
+      ],
+    }
+  }
+  // A dealer invoice keeps its serials on the invoice: match the line of that serial's product only.
+  const dealerSold = await prisma.serialNumber.findMany({
+    where: { serialNumber: ci, dealerInvoiceId: { not: null } },
+    select: { dealerInvoiceId: true, productId: true },
+    take: 200,
+  })
+  return {
+    OR: [
+      ...model,
+      { productName: ci },
+      { serialNumbers: { some: { serialNumber: ci } } },
+      ...dealerSold.map(sn => ({ invoiceId: sn.dealerInvoiceId, productId: sn.productId })),
+      { manualSerialNumbers: { hasSome: [...new Set([q, q.toUpperCase()])] } },
+    ],
+  }
+}
+
+export const getStockHistory = async (user, { type, page = 1, limit = 20, branchId, productId, startDate, endDate, paidOnly, search } = {}) => {
   const skip = (page - 1) * limit
   const branchFilter = user.role === 'SUPER_ADMIN' ? (branchId ? { branchId } : {}) : { branchId: user.branchId }
   const dateFilter = {}
@@ -497,7 +550,8 @@ export const getStockHistory = async (user, { type, page = 1, limit = 20, branch
     if (endDate) dateFilter.date.lte = endOfDayFromInput(endDate)
   }
 
-  const baseWhere = { ...branchFilter, ...(productId && { productId }), ...dateFilter }
+  const searchWhere = await historySearchWhere(type, search)
+  const baseWhere = { ...branchFilter, ...(productId && { productId }), ...dateFilter, ...(searchWhere && { AND: [searchWhere] }) }
 
   if (type === 'in') {
     const where = { ...baseWhere, origin: { not: 'DEALER_SUPPLY' } }

@@ -1185,3 +1185,54 @@ test('sales page list (paidOnly) hides due invoice lines; stock history keeps th
   await invoices.setInvoiceStatus(due.id, 'PAID', admin)
   assert.equal((await stock.getStockHistory(admin, { type: 'out', branchId: b.id, paidOnly: 'true' })).items.length, 1)
 })
+
+test('stock history search by serial or model; dealers overview shows total due and paid-only revenue', async () => {
+  const b = await prisma.branch.create({ data: { name: 'Search Branch', code: 'SR' } })
+  const admin = await prisma.user.create({ data: { name: 'adminSR', email: 'adminSR@t.local', password: 'x', role: 'BRANCH_ADMIN', branchId: b.id }, include: { permissions: true } })
+  const p = await products.createProduct({ name: 'Naida Search R', sku: sku(), hasSerialNumbers: true }, admin)
+  const q = await products.createProduct({ name: 'Other Thing', sku: sku(), hasSerialNumbers: false }, admin)
+  await stock.stockIn({ productId: p.id, branchId: b.id, quantity: 3, purchasePrice: 100, mrp: 300, serialNumbers: ['SRCH-AAA1', 'SRCH-BBB2 / SRCH-BBB3', 'SRCH-CCC4'] }, admin)
+  await stock.stockIn({ productId: q.id, branchId: b.id, quantity: 5, purchasePrice: 10 }, admin)
+  const ids = async (type, search) => (await stock.getStockHistory(admin, { type, branchId: b.id, search })).items.map(i => i.productId)
+
+  assert.deepEqual(await ids('in', 'srch-bbb3'), [p.id], 'half of a pair finds the purchase')
+  assert.deepEqual(await ids('in', 'naida'), [p.id], 'model name')
+  assert.equal((await ids('in', '')).length, 2, 'empty search = everything')
+  assert.deepEqual(await ids('in', 'NO-SUCH-SERIAL'), [])
+
+  // a serial given to a dealer leaves the purchase record, yet still finds it
+  const d = (await prisma.dealer.create({ data: { name: 'Search Dealer', branchId: b.id } })).id
+  const s1 = await prisma.serialNumber.findFirst({ where: { serialNumber: 'SRCH-AAA1' } })
+  await dealers.createDealerStockIn(d, { productId: p.id, branchId: b.id, quantity: 1, costPrice: 100, serialNumberIds: [s1.id] }, admin.id)
+  assert.deepEqual(await ids('in', 'SRCH-AAA1'), [p.id])
+
+  // stock out: branch serial, dealer serial, model
+  const s3 = await prisma.serialNumber.findFirst({ where: { serialNumber: 'SRCH-CCC4' } })
+  await invoices.createInvoice({ branchId: b.id, customerName: 'A', items: [
+    { productId: p.id, quantity: 1, sellingPrice: 500, serialNumberIds: [s3.id] },
+    { productId: q.id, quantity: 1, sellingPrice: 20 },
+  ] }, admin)
+  await invoices.createInvoice({ branchId: b.id, customerName: 'B', dealerId: d, status: 'DUE', items: [{ productId: p.id, quantity: 1, sellingPrice: 700, gstRate: 0, serialNumberIds: [s1.id] }] }, admin)
+  assert.deepEqual(await ids('out', 'ccc4'), [p.id], 'only the line of that serial')
+  assert.deepEqual(await ids('out', 'SRCH-AAA1'), [p.id], 'dealer invoice serial')
+  assert.deepEqual(await ids('out', 'other thing'), [q.id])
+
+  // dealers overview: due counted in Total Due, not in revenue
+  let ov = await dealers.getDealersOverviewStats(b.id)
+  assert.equal(ov.totalDueAmount, 700)
+  assert.equal(ov.dueInvoiceCount, 1)
+  assert.equal(ov.totalWholesaleRevenue, 0)
+  const dueList = await dealers.getDealerMainInvoices(d, { status: 'DUE' })
+  assert.equal(dueList.invoices.length, 1)
+  // a brand-new dealer's due adds to the same total
+  const d2 = (await prisma.dealer.create({ data: { name: 'New Dealer', branchId: b.id } })).id
+  const s2 = await prisma.serialNumber.findFirst({ where: { serialNumber: 'SRCH-BBB2 / SRCH-BBB3' } })
+  await dealers.createDealerStockIn(d2, { productId: p.id, branchId: b.id, quantity: 1, costPrice: 100, serialNumberIds: [s2.id] }, admin.id)
+  const inv2 = await invoices.createInvoice({ branchId: b.id, customerName: 'C', dealerId: d2, status: 'DUE', items: [{ productId: p.id, quantity: 1, sellingPrice: 900, gstRate: 0, serialNumberIds: [s2.id] }] }, admin)
+  ov = await dealers.getDealersOverviewStats(b.id)
+  assert.equal(ov.totalDueAmount, 1600)
+  await invoices.setInvoiceStatus(inv2.id, 'PAID', admin)
+  ov = await dealers.getDealersOverviewStats(b.id)
+  assert.equal(ov.totalDueAmount, 700)
+  assert.equal(ov.totalWholesaleRevenue, 900)
+})

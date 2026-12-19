@@ -109,7 +109,7 @@ export async function getDealerBalances(db, dealerWhere) {
     }),
     db.stockOut.findMany({
       where: { invoice: { dealer: dealerWhere } },
-      select: { productId: true, productName: true, quantity: true, sellingPrice: true, date: true, invoice: { select: { dealerId: true } } },
+      select: { productId: true, productName: true, quantity: true, sellingPrice: true, date: true, invoice: { select: { dealerId: true, status: true } } },
     }),
   ])
 
