@@ -23,6 +23,7 @@ const expenses = await import('../src/modules/expenses/expenses.service.js')
 const products = await import('../src/modules/products/products.service.js')
 const { hasPermission } = await import('../src/middlewares/role.middleware.js')
 const settingsSvc = await import('../src/modules/settings/settings.service.js')
+const leads = await import('../src/modules/leads/leads.service.js')
 
 const ctx = {}
 const qty = async (productId, branchId) =>
@@ -1235,4 +1236,78 @@ test('stock history search by serial or model; dealers overview shows total due 
   ov = await dealers.getDealersOverviewStats(b.id)
   assert.equal(ov.totalDueAmount, 700)
   assert.equal(ov.totalWholesaleRevenue, 900)
+})
+
+test('leads: create, duplicate mobile, drag move, notes, branch isolation, import', async () => {
+  const a = ctx.adminA, s = ctx.staffA, b = ctx.adminB
+  const l1 = await leads.createLead({ name: 'Ramesh', mobile: '+91 98765-43210', source: 'Walk-in', interest: 'Hearing Aid' }, s)
+  assert.equal(l1.mobile, '9876543210')
+  assert.equal(l1.stage, 'NEW')
+  assert.equal(l1.branchId, ctx.branchA.id)
+  await expectReject(leads.createLead({ name: 'Again', mobile: '09876543210' }, a), /already a lead/)
+  await expectReject(leads.createLead({ name: 'X', mobile: '123' }, a), /valid mobile/)
+  // same number in another branch is allowed
+  const lb = await leads.createLead({ name: 'Other', mobile: '9876543210' }, b)
+  assert.equal(lb.branchId, ctx.branchB.id)
+
+  const l2 = await leads.createLead({ name: 'Sita', mobile: '9000000002', followUpDate: '2026-01-10' }, a)
+  let board = await leads.getBoard({}, s)
+  const col = (st) => board.columns.find(c => c.stage === st)
+  assert.deepEqual(col('NEW').leads.map(l => l.name), ['Sita', 'Ramesh'], 'newest on top')
+  assert.equal(col('NEW').count, 2, 'branch B lead not visible')
+
+  // drag Ramesh above Sita, then into Trial, then Converted
+  await leads.moveLead(l1.id, { stage: 'NEW', afterId: l2.id }, s)
+  board = await leads.getBoard({}, s)
+  assert.deepEqual(col('NEW').leads.map(l => l.name), ['Ramesh', 'Sita'])
+  await leads.moveLead(l1.id, { stage: 'TRIAL' }, s)
+  const conv = await leads.moveLead(l1.id, { stage: 'CONVERTED' }, s)
+  assert.ok(conv.convertedAt)
+  await expectReject(leads.moveLead(l1.id, { stage: 'WRONG' }, s), /Invalid stage/)
+  await expectReject(leads.moveLead(l1.id, { stage: 'NEW' }, b), /access/)
+
+  await leads.addNote(l2.id, { message: 'Called, will visit Monday', type: 'CALL', followUpDate: '2026-02-01' }, s)
+  const full = await leads.getLeadById(l2.id, s)
+  assert.equal(full.activities[0].type, 'CALL')
+  assert.equal(full.followUpDate.toISOString().slice(0, 10), '2026-02-01')
+  const hist = (await leads.getLeadById(l1.id, a)).activities.filter(x => x.type === 'STAGE_CHANGE').map(x => x.toStage)
+  assert.deepEqual(hist, ['CONVERTED', 'TRIAL'])
+
+  const st = await leads.getStats({}, a)
+  assert.equal(st.total, 2)
+  assert.equal(st.stageCounts.CONVERTED, 1)
+  assert.equal(st.convertedThisMonth, 1)
+  assert.equal(st.overdue, 1, 'Sita follow-up date is in the past')
+
+  const list = await leads.getLeads({ search: '43210' }, a)
+  assert.deepEqual(list.leads.map(l => l.name), ['Ramesh'])
+
+  // import: dry run first saves nothing
+  const rows = [
+    { __row: 2, name: 'Imp One', mobile: '91 9111111111', stage: 'Follow up', assignedTo: 'staffA', age: '64' },
+    { __row: 3, name: 'Imp Two', mobile: '9111111111' },
+    { __row: 4, name: '', mobile: '9222222222' },
+    { __row: 5, name: 'Old', mobile: '9876543210' },
+    { __row: 6, name: 'Bad', mobile: '12' },
+    { __row: 7, name: 'Imp Three', mobile: '9333333333', stage: 'Won' },
+  ]
+  const dry = await leads.importLeads({ rows, dryRun: true }, s)
+  assert.equal(dry.willImport, 2)
+  assert.deepEqual(dry.skipped.map(x => x.row), [3, 4, 5, 6])
+  assert.equal((await leads.getStats({}, a)).total, 2, 'dry run saved nothing')
+  const done = await leads.importLeads({ rows }, s)
+  assert.equal(done.created, 2)
+  const imp = (await leads.getLeads({ search: 'Imp' }, a)).leads
+  const one = imp.find(l => l.name === 'Imp One')
+  assert.equal(one.stage, 'FOLLOW_UP')
+  assert.equal(one.age, 64)
+  assert.equal(one.assignedTo?.id, s.id)
+  assert.ok(imp.find(l => l.name === 'Imp Three').convertedAt)
+
+  // delete: staff no, admin of the branch yes; activities go with it
+  await expectReject(leads.deleteLead(l2.id, s), /Only admins/)
+  await expectReject(leads.deleteLead(l2.id, b), /access/)
+  await leads.deleteLead(l2.id, a)
+  assert.equal(await prisma.leadActivity.count({ where: { leadId: l2.id } }), 0)
+  assert.equal((await leads.getStats({}, ctx.superAdmin)).total, 4, 'super admin sees all branches')
 })

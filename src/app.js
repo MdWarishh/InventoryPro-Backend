@@ -24,6 +24,7 @@ import attendanceRoutes from './modules/attendance/attendance.routes.js'
 import expensesRouter from './modules/expenses/expenses.routes.js'
 import taskRoutes from './modules/tasks/task.routes.js'
 import labelsRoutes from './modules/labels/labels.routes.js'
+import leadsRoutes from './modules/leads/leads.routes.js'
 
 const app = express()
 
@@ -88,6 +89,7 @@ app.use('/api/attendance', attendanceRoutes)
 app.use('/api/expenses', expensesRouter)
 app.use('/api/tasks', taskRoutes)
 app.use('/api/labels', labelsRoutes)
+app.use('/api/leads', leadsRoutes)
 app.use(errorMiddleware)
 
 export default app
