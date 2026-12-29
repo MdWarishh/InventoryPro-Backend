@@ -1311,3 +1311,57 @@ test('leads: create, duplicate mobile, drag move, notes, branch isolation, impor
   assert.equal(await prisma.leadActivity.count({ where: { leadId: l2.id } }), 0)
   assert.equal((await leads.getStats({}, ctx.superAdmin)).total, 4, 'super admin sees all branches')
 })
+
+test('lead stages: add, rename, colour, reorder, won type, delete moves leads', async () => {
+  const a = ctx.adminA, s = ctx.staffA
+  let list = await leads.listStages()
+  assert.deepEqual(list.map(x => x.key), ['NEW', 'CONTACTED', 'FOLLOW_UP', 'TEST_BOOKED', 'TRIAL', 'CONVERTED', 'LOST'])
+  await expectReject(leads.createStage({ name: 'Hack' }, s), /Only admins/)
+  await expectReject(leads.createStage({ name: 'new' }, a), /already exists/)
+  await expectReject(leads.createStage({ name: 'X', color: 'red' }, a), /colour/)
+
+  const vip = await leads.createStage({ name: 'Home Visit', color: '#14B8A6' }, a)
+  assert.equal(vip.key, 'HOME_VISIT')
+  assert.equal(vip.color, '#14b8a6')
+  const paid = await leads.createStage({ name: 'Paid Advance', type: 'WON' }, a)
+  list = await leads.listStages()
+  assert.deepEqual(list.slice(-2).map(x => x.name), ['Home Visit', 'Paid Advance'])
+
+  // reorder: Home Visit to the front
+  const ids = list.map(x => x.id)
+  const order = [vip.id, ...ids.filter(i => i !== vip.id)]
+  list = await leads.reorderStages({ ids: order }, a)
+  assert.equal(list[0].key, 'HOME_VISIT')
+  await expectReject(leads.reorderStages({ ids: order.slice(1) }, a), /refresh/)
+  const board = await leads.getBoard({}, a)
+  assert.equal(board.columns[0].stage, 'HOME_VISIT')
+
+  // rename keeps leads, new leads default to the first column
+  const l = await leads.createLead({ name: 'Stage Test', mobile: '9555500001' }, a)
+  assert.equal(l.stage, 'HOME_VISIT')
+  await leads.updateStage(vip.id, { name: 'Ghar Visit', color: '#0d9488' }, a)
+  assert.equal((await leads.getLeadById(l.id, a)).stage, 'HOME_VISIT')
+  assert.equal((await leads.listStages())[0].name, 'Ghar Visit')
+
+  // a WON-type custom stage counts as converted
+  const before = (await leads.getStats({}, a)).convertedThisMonth
+  const moved = await leads.moveLead(l.id, { stage: 'Paid Advance' }, a)
+  assert.equal(moved.stage, paid.key)
+  assert.ok(moved.convertedAt)
+  assert.equal((await leads.getStats({}, a)).convertedThisMonth, before + 1)
+
+  // deleting a stage with leads needs a target; leads move, history logged
+  await expectReject(leads.deleteStage(paid.id, {}, a), /Choose a stage/)
+  const res = await leads.deleteStage(paid.id, { moveTo: 'CONTACTED' }, a)
+  assert.equal(res.moved, 1)
+  const after = await leads.getLeadById(l.id, a)
+  assert.equal(after.stage, 'CONTACTED')
+  assert.equal(after.convertedAt, null)
+  assert.match(after.activities[0].message, /deleted/)
+  await leads.deleteStage(vip.id, {}, a) // empty stage: no target needed
+  assert.equal((await leads.listStages()).length, 7)
+  // import understands stage names
+  const imp = await leads.importLeads({ rows: [{ name: 'Imp S', mobile: '9555500002', stage: 'test booked' }] }, a)
+  assert.equal(imp.created, 1)
+  assert.equal((await leads.getLeads({ search: 'Imp S' }, a)).leads[0].stage, 'TEST_BOOKED')
+})
