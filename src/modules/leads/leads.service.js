@@ -1,4 +1,5 @@
 import prisma from '../../config/db.js'
+import { canUse } from '../../middlewares/role.middleware.js'
 import { dateOnly, istCalendar } from '../../utils/stockLedger.js'
 
 const isAdmin = (user) => user.role === 'SUPER_ADMIN' || user.role === 'BRANCH_ADMIN'
@@ -404,7 +405,7 @@ export const addNote = async (id, data, user) => {
 }
 
 export const deleteLead = async (id, user) => {
-  if (!isAdmin(user)) throw bad('Only admins can delete leads.', 403)
+  if (!canUse(user, 'LEADS', 'delete')) throw bad('You do not have permission to delete leads.', 403)
   await getAccessibleLead(id, user)
   await prisma.lead.delete({ where: { id } })
 }

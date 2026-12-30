@@ -84,6 +84,9 @@ enum Module {
   ATTENDANCE
   EXPENSES
   TASKS
+  INVOICES
+  LEADS
+  DELIVERY_CHALLANS
 }
 
 enum AttendanceStatus {

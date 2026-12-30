@@ -1,5 +1,6 @@
 import ExcelJS from 'exceljs'
 import prisma from '../../config/db.js'
+import { printSettingsFor } from '../../utils/displaySettings.js'
 import { Prisma } from '@prisma/client'
 import { generateInvoiceNumber, resetInvoiceCounter } from '../../utils/generateInvoiceNo.js'
 import {
@@ -690,6 +691,8 @@ export const getInvoiceById = async (id, user) => {
     where: { id: invoice.branchId },
     include: { settings: true },
   })
+  // Print format = the invoice branch's settings (main branch's if never filled in).
+  if (branch) branch.settings = await printSettingsFor(branch.id, branch.settings)
 
   return stripCostForUser({ ...invoice, branch }, user)
 }

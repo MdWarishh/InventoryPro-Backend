@@ -21,7 +21,7 @@ const dealers = await import('../src/modules/dealers/dealers.service.js')
 const reports = await import('../src/modules/reports/reports.service.js')
 const expenses = await import('../src/modules/expenses/expenses.service.js')
 const products = await import('../src/modules/products/products.service.js')
-const { hasPermission } = await import('../src/middlewares/role.middleware.js')
+const { hasPermission, canUse, pagePermission } = await import('../src/middlewares/role.middleware.js')
 const settingsSvc = await import('../src/modules/settings/settings.service.js')
 const leads = await import('../src/modules/leads/leads.service.js')
 const challans = await import('../src/modules/delivery-challans/delivery-challans.service.js')
@@ -1308,7 +1308,7 @@ test('leads: create, duplicate mobile, drag move, notes, branch isolation, impor
   assert.ok(imp.find(l => l.name === 'Imp Three').convertedAt)
 
   // delete: staff no, admin of the branch yes; activities go with it
-  await expectReject(leads.deleteLead(l2.id, s), /Only admins/)
+  await expectReject(leads.deleteLead(l2.id, s), /permission to delete leads/)
   await expectReject(leads.deleteLead(l2.id, b), /access/)
   await leads.deleteLead(l2.id, a)
   assert.equal(await prisma.leadActivity.count({ where: { leadId: l2.id } }), 0)
@@ -1474,9 +1474,72 @@ test('delivery challans: numbering, totals, edit, status, overdue, search, branc
   assert.equal(found[0].stock, 3)
 
   // delete: admins only; stock never moved
-  await expectReject(challans.deleteChallan(c2.id, staff2), /Only an admin/)
+  await expectReject(challans.deleteChallan(c2.id, staff2), /permission to delete a challan/)
   await challans.deleteChallan(c2.id, admin)
   assert.equal(await prisma.deliveryChallanItem.count({ where: { challanId: c2.id } }), 0)
   const stockAfter = await prisma.productStock.findFirst({ where: { productId: p.id, branchId: b1.id } })
   assert.equal(stockAfter.currentStock, stockBefore.currentStock, 'challans never change stock')
+})
+
+test('page permissions: invoices, leads, challans — old staff keep access, saved rows decide, admins always', async () => {
+  const run = (mw, user) => { let r; mw({ user }, { status: (s) => { r = s; return { json: () => {} } } }, () => { r = 'next' }); return r }
+  const b = await prisma.branch.create({ data: { name: 'Perm Branch', code: 'PRM' } })
+  const old = await prisma.user.create({ data: { name: 'oldStaff', email: 'oldStaff@t.local', password: 'x', role: 'STAFF', branchId: b.id }, include: { permissions: true } })
+  // a staff user saved before these modules existed: same access as before
+  assert.equal(run(pagePermission('INVOICES', 'view'), old), 'next')
+  assert.equal(run(pagePermission('INVOICES', 'create'), old), 'next')
+  assert.equal(run(pagePermission('INVOICES', 'edit'), old), 403, 'invoice edit stayed admin-only')
+  assert.equal(run(pagePermission('INVOICES', 'delete'), old), 403)
+  assert.equal(run(pagePermission('LEADS', 'edit'), old), 'next')
+  assert.equal(run(pagePermission('LEADS', 'delete'), old), 403)
+  assert.equal(run(pagePermission('DELIVERY_CHALLANS', 'create'), old), 'next')
+  assert.equal(run(pagePermission('DELIVERY_CHALLANS', 'delete'), old), 403)
+  // admins always
+  const ba = await prisma.user.create({ data: { name: 'baPerm', email: 'baPerm@t.local', password: 'x', role: 'BRANCH_ADMIN', branchId: b.id }, include: { permissions: true } })
+  for (const m of ['INVOICES', 'LEADS', 'DELIVERY_CHALLANS']) assert.equal(run(pagePermission(m, 'delete'), ba), 'next')
+  // admin saves permissions through the users service: off rows block, on rows allow
+  const usersSvc = await import('../src/modules/users/users.service.js')
+  await usersSvc.updateUser(old.id, { permissions: [
+    { module: 'INVOICES', canView: false, canCreate: false, canEdit: false, canDelete: false },
+    { module: 'LEADS', canView: true, canCreate: true, canEdit: true, canDelete: true },
+    { module: 'DELIVERY_CHALLANS', canView: true, canCreate: false, canEdit: false, canDelete: false },
+  ] }, ba)
+  const saved = await prisma.user.findUnique({ where: { id: old.id }, include: { permissions: true } })
+  assert.equal(saved.permissions.length, 3, 'all-off row is stored, so it is not treated as "never set"')
+  assert.equal(run(pagePermission('INVOICES', 'view'), saved), 403)
+  assert.equal(run(pagePermission('LEADS', 'delete'), saved), 'next')
+  assert.equal(run(pagePermission('DELIVERY_CHALLANS', 'view'), saved), 'next')
+  assert.equal(run(pagePermission('DELIVERY_CHALLANS', 'create'), saved), 403)
+  // service-level delete follows the permission too
+  const lead = await leads.createLead({ name: 'Perm Lead', mobile: '9000011111' }, saved)
+  await leads.deleteLead(lead.id, saved)
+  const c = await challans.createChallan({ date: '2026-12-10', consigneeName: 'X', items: [{ productName: 'A', quantity: 1, unitPrice: 1 }] }, ba)
+  await expectReject(challans.deleteChallan(c.id, saved), /permission/)
+  assert.ok(canUse(ba, 'DELIVERY_CHALLANS', 'delete'))
+})
+
+test('print format: a branch with empty invoice settings prints in the main branch format; own settings win', async () => {
+  const main = await prisma.branch.findFirst({ where: { isMainBranch: true } })
+    ?? await prisma.branch.create({ data: { name: 'Main Print', code: 'MNP', isMainBranch: true } })
+  await prisma.settings.upsert({ where: { branchId: main.id }, update: { companyName: 'Limra Main', logo: 'https://x/logo.png', authorizedSignature: 'https://x/sig.png' },
+    create: { branchId: main.id, companyName: 'Limra Main', logo: 'https://x/logo.png', authorizedSignature: 'https://x/sig.png' } })
+  const bare = await prisma.branch.create({ data: { name: 'Bare Branch', code: 'BAR' } })
+  await prisma.settings.create({ data: { branchId: bare.id, invoicePrefix: 'BAR' } })
+  const own = await prisma.branch.create({ data: { name: 'Own Branch', code: 'OWN' } })
+  await prisma.settings.create({ data: { branchId: own.id, companyName: 'Limra Own', invoicePrefix: 'OWN' } })
+  const staffBare = await prisma.user.create({ data: { name: 'staffBare', email: 'staffBare@t.local', password: 'x', role: 'STAFF', branchId: bare.id }, include: { permissions: true } })
+  const staffOwn = await prisma.user.create({ data: { name: 'staffOwn', email: 'staffOwn@t.local', password: 'x', role: 'STAFF', branchId: own.id }, include: { permissions: true } })
+  const i1 = await invoices.createInvoice({ branchId: bare.id, customerName: 'P1', items: [{ productName: 'Therapy', quantity: 1, sellingPrice: 500 }] }, staffBare)
+  assert.match(i1.invoiceNumber, /^BAR/, 'numbering keeps the branch prefix')
+  const v1 = await invoices.getInvoiceById(i1.id, staffBare)
+  assert.equal(v1.branch.settings.companyName, 'Limra Main')
+  assert.equal(v1.branch.settings.authorizedSignature, 'https://x/sig.png')
+  assert.equal(v1.branch.settings.invoicePrefix, 'BAR')
+  assert.equal((await prisma.settings.findUnique({ where: { branchId: bare.id } })).companyName, null, 'stored settings untouched')
+  const i2 = await invoices.createInvoice({ branchId: own.id, customerName: 'P2', items: [{ productName: 'Therapy', quantity: 1, sellingPrice: 500 }] }, staffOwn)
+  assert.equal((await invoices.getInvoiceById(i2.id, staffOwn)).branch.settings.companyName, 'Limra Own')
+  // staff can never put an invoice in another branch
+  await expectReject(invoices.createInvoice({ branchId: own.id, customerName: 'P3', items: [{ productName: 'T', quantity: 1, sellingPrice: 1 }] }, staffBare), /branch/i)
+  const dc = await challans.createChallan({ date: '2026-12-10', consigneeName: 'Y', items: [{ productName: 'A', quantity: 1, unitPrice: 1 }] }, staffBare)
+  assert.equal((await challans.getChallanById(dc.id, staffBare)).branch.settings.companyName, 'Limra Main')
 })

@@ -1,10 +1,11 @@
 import prisma from '../../config/db.js'
+import { canUse } from '../../middlewares/role.middleware.js'
+import { printSettingsFor } from '../../utils/displaySettings.js'
 import { dateOnly, istCalendar, startOfDayFromInput, endOfDayFromInput } from '../../utils/stockLedger.js'
 
 // Delivery challans are documents only: creating, editing, cancelling or
 // deleting one never changes stock, serial numbers, invoices or dealers.
 
-const isAdmin = (user) => user.role === 'SUPER_ADMIN' || user.role === 'BRANCH_ADMIN'
 const bad = (message, statusCode = 400) => ({ statusCode, message })
 
 export const CHALLAN_STATUSES = ['DRAFT', 'IN_TRANSIT', 'AT_SERVICE_CENTRE', 'RECEIVED', 'RETURNED', 'CANCELLED']
@@ -214,12 +215,18 @@ export const setStatus = async (id, status, user) => {
 }
 
 export const deleteChallan = async (id, user) => {
-  if (!isAdmin(user)) throw bad('Only an admin can delete a challan. You can cancel it instead.', 403)
+  if (!canUse(user, 'DELIVERY_CHALLANS', 'delete')) throw bad('You do not have permission to delete a challan. You can cancel it instead.', 403)
   await findOwn(id, user)
   await prisma.deliveryChallan.delete({ where: { id } })
 }
 
-export const getChallanById = async (id, user) => decorate(await findOwn(id, user))
+// Print format = the challan branch's settings (main branch's if never filled in).
+const withPrintSettings = async (c) => {
+  if (c?.branch) c.branch = { ...c.branch, settings: await printSettingsFor(c.branchId, c.branch.settings) }
+  return c
+}
+
+export const getChallanById = async (id, user) => decorate(await withPrintSettings(await findOwn(id, user)))
 
 // ─── List + summary cards ────────────────────────────────────────────────
 const listWhere = (query, user) => {
