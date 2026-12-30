@@ -163,15 +163,16 @@ const totalRevenue = allInvoices.reduce((sum, inv) => sum + inv.totalAmount, 0)
     acc.cogs += (unit || 0) * l.quantity
     return acc
   }, { cogs: 0, missing: 0 })
-  const exGst = (invs) => invs.reduce((sum, inv) => sum + inv.totalAmount - (inv.gstAmount || 0), 0)
   const allCost = costOf(allStockOuts)
   const monthCost = costOf(monthSales)
-  // All-time profit, as the owner wants it: total revenue − total expenses
-  // (every expense, supplier payments included). This-month profit below keeps
-  // the purchase-cost method.
+  // Profit, as the owner wants it: revenue − expenses (every expense, supplier
+  // payments included). Revenue = PAID invoice totals, same as Total Revenue.
+  //   All time:   total revenue − total expenses
+  //   This month: this month's revenue − this month's expenses
   const allExpenses = totalExp.operating + totalExp.supplier
   const totalProfit = totalRevenue - allExpenses
-  const monthProfit  = exGst(monthInvoices) - monthCost.cogs - monthExpense
+  const monthAllExpenses = monthExp.operating + monthExp.supplier
+  const monthProfit  = monthSalesAmount - monthAllExpenses
 
   // Both stock values are computed from the live branch stock (currentStock), so
   // they go down automatically when stock goes out and up when stock comes in.
@@ -216,6 +217,8 @@ monthSales: { amount: monthSalesAmount, count: monthSalesInvoiceIds.size },
       monthExpense,
       totalProfit,
       monthProfit,
+      monthRevenue: monthSalesAmount,
+      monthTotalExpense: monthAllExpenses,
       totalSupplierPayments: totalExp.supplier,
       monthSupplierPayments: monthExp.supplier,
       totalCogs: allCost.cogs,
