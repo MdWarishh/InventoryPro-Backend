@@ -197,6 +197,7 @@ model Branch {
   users           User[]
   expenses  Expense[]
   leads     Lead[]
+  deliveryChallans DeliveryChallan[]
 
   @@map("branches")
 }
@@ -912,4 +913,66 @@ model LeadActivity {
 
   @@index([leadId, createdAt])
   @@map("lead_activities")
+}
+
+// ─── Delivery Challans ───────────────────────────────────────────────────────
+// A challan is a document for goods sent out (repair, returnable, stock
+// transfer). It does not change stock. Consignee / shipped-to details are
+// copied onto the challan, so an old challan never changes when a party does.
+model DeliveryChallan {
+  id                 String    @id @default(cuid())
+  challanNumber      String    @unique
+  date               DateTime
+  type               String    @default("Hearing Aid & Repair")
+  status             String    @default("DRAFT") // DRAFT | IN_TRANSIT | AT_SERVICE_CENTRE | RECEIVED | RETURNED | CANCELLED
+  branchId           String
+  branch             Branch    @relation(fields: [branchId], references: [id])
+  placeOfSupplyCode  String?
+  transporter        String?
+  trackingNumber     String?
+  expectedReturnDate DateTime?
+  dealerId           String?
+  consigneeName      String
+  consigneeAddress   String?
+  consigneeMobile    String?
+  consigneeState     String?
+  consigneeGstin     String?
+  sameAsConsignee    Boolean   @default(true)
+  shipName           String?
+  shipAddress        String?
+  shipMobile         String?
+  shipState          String?
+  shipGstin          String?
+  remarks            String?
+  signatory          String?
+  totalQty           Int       @default(0)
+  totalDiscount      Float     @default(0)
+  totalValue         Float     @default(0)
+  statusChangedAt    DateTime?
+  createdById        String?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+  items              DeliveryChallanItem[]
+
+  @@index([branchId, date])
+  @@index([status])
+  @@map("delivery_challans")
+}
+
+model DeliveryChallanItem {
+  id            String          @id @default(cuid())
+  challanId     String
+  challan       DeliveryChallan @relation(fields: [challanId], references: [id], onDelete: Cascade)
+  productId     String?
+  productName   String
+  serialNumbers String?
+  hsnCode       String?
+  quantity      Int             @default(1)
+  unitPrice     Float           @default(0)
+  discount      Float           @default(0)
+  amount        Float           @default(0)
+  position      Int             @default(0)
+
+  @@index([challanId])
+  @@map("delivery_challan_items")
 }

@@ -24,6 +24,7 @@ const products = await import('../src/modules/products/products.service.js')
 const { hasPermission } = await import('../src/middlewares/role.middleware.js')
 const settingsSvc = await import('../src/modules/settings/settings.service.js')
 const leads = await import('../src/modules/leads/leads.service.js')
+const challans = await import('../src/modules/delivery-challans/delivery-challans.service.js')
 
 const ctx = {}
 const qty = async (productId, branchId) =>
@@ -1366,4 +1367,116 @@ test('lead stages: add, rename, colour, reorder, won type, delete moves leads', 
   const imp = await leads.importLeads({ rows: [{ name: 'Imp S', mobile: '9555500002', stage: 'test booked' }] }, a)
   assert.equal(imp.created, 1)
   assert.equal((await leads.getLeads({ search: 'Imp S' }, a)).leads[0].stage, 'TEST_BOOKED')
+})
+
+test('delivery challans: numbering, totals, edit, status, overdue, search, branch isolation, stock untouched', async () => {
+  const b1 = await prisma.branch.create({ data: { name: 'DC Delhi', code: 'DCD' } })
+  const b2 = await prisma.branch.create({ data: { name: 'DC Lucknow', code: 'DCL' } })
+  const admin = await prisma.user.create({ data: { name: 'adminDC', email: 'adminDC@t.local', password: 'x', role: 'SUPER_ADMIN' }, include: { permissions: true } })
+  const staff1 = await prisma.user.create({ data: { name: 'staffDC1', email: 'staffDC1@t.local', password: 'x', role: 'STAFF', branchId: b1.id }, include: { permissions: true } })
+  const staff2 = await prisma.user.create({ data: { name: 'staffDC2', email: 'staffDC2@t.local', password: 'x', role: 'STAFF', branchId: b2.id }, include: { permissions: true } })
+  const p = await products.createProduct({ name: 'DC Moxi', sku: sku(), hasSerialNumbers: false, hsnCode: '9021' }, admin)
+  await stock.stockIn({ productId: p.id, branchId: b1.id, quantity: 3, purchasePrice: 100, mrp: 300 }, admin)
+  const stockBefore = await prisma.productStock.findFirst({ where: { productId: p.id, branchId: b1.id } })
+
+  const first = await challans.getNextNumber()
+  assert.match(first, /^DC-\d{5}$/)
+  const base = {
+    date: '2026-12-10', type: 'Hearing Aid & Repair', status: 'IN_TRANSIT',
+    consigneeName: 'Sonova Hearing India', consigneeAddress: 'Kurla West, Mumbai', consigneeMobile: '8802666786', consigneeState: 'Maharashtra', consigneeGstin: '27abcde1234f1z5',
+    transporter: 'Nawaz International Courier', trackingNumber: 'NIC88421', expectedReturnDate: '2026-12-20', placeOfSupplyCode: '27',
+    items: [
+      { productId: p.id, productName: 'DC Moxi', serialNumbers: 'SN 2349X81', hsnCode: '9021', quantity: 1, unitPrice: 30000, discount: 0 },
+      { productName: 'Naida L-70 UP (patient)', serialNumbers: 'SN 1873K22', hsnCode: '9021', quantity: 2, unitPrice: 60000, discount: 1000 },
+      { productName: '   ', quantity: 1, unitPrice: 5 }, // blank row is ignored
+    ],
+  }
+  const c1 = await challans.createChallan({ ...base, branchId: b1.id }, staff1)
+  assert.equal(c1.challanNumber, first, 'blank number gets the next DC number')
+  assert.equal(c1.branchId, b1.id)
+  assert.equal(c1.items.length, 2)
+  assert.equal(c1.totalQty, 3)
+  assert.equal(c1.totalDiscount, 1000)
+  assert.equal(c1.totalValue, 30000 + 120000 - 1000)
+  assert.equal(c1.items[1].amount, 119000)
+  assert.equal(c1.consigneeGstin, '27ABCDE1234F1Z5')
+  assert.equal(c1.shipName, 'Sonova Hearing India', 'same as consignee copies the party')
+  assert.equal(c1.date.toISOString(), '2026-12-10T00:00:00.000Z')
+  assert.equal(c1.overdue, true, 'return date passed while still out')
+
+  // staff cannot send a challan from another branch
+  const c2 = await challans.createChallan({ ...base, branchId: b1.id, consigneeName: 'Limra – Lucknow Branch', type: 'Stock Transfer', status: 'DRAFT', expectedReturnDate: '' }, staff2)
+  assert.equal(c2.branchId, b2.id)
+  assert.equal(c2.overdue, false)
+  const n1 = Number(c1.challanNumber.slice(3)), n2 = Number(c2.challanNumber.slice(3))
+  assert.equal(n2, n1 + 1, 'one number series for all branches')
+  await expectReject(challans.getChallanById(c2.id, staff1), /not found/)
+  await expectReject(challans.updateChallan(c2.id, { ...base }, staff1), /not found/)
+
+  // manual number, duplicates refused
+  const c3 = await challans.createChallan({ ...base, branchId: b1.id, challanNumber: 'inv-00033', expectedReturnDate: '2099-01-01' }, admin)
+  assert.equal(c3.challanNumber, 'INV-00033')
+  await expectReject(challans.createChallan({ ...base, branchId: b1.id, challanNumber: 'INV-00033' }, admin), /already used/)
+  await expectReject(challans.updateChallan(c3.id, { ...base, challanNumber: c1.challanNumber }, admin), /already used/)
+
+  // validation
+  await expectReject(challans.createChallan({ ...base, consigneeName: ' ' }, staff1), /Consignee/)
+  await expectReject(challans.createChallan({ ...base, items: [] }, staff1), /at least one item/)
+  await expectReject(challans.createChallan({ ...base, items: [{ productName: 'X', quantity: 0, unitPrice: 1 }] }, staff1), /quantity/)
+  await expectReject(challans.createChallan({ ...base, items: [{ productName: 'X', quantity: 1, unitPrice: 10, discount: 20 }] }, staff1), /discount/)
+  await expectReject(challans.createChallan({ ...base, expectedReturnDate: '2026-12-01' }, staff1), /before the challan date/)
+  await expectReject(challans.createChallan({ ...base, status: 'LOST' }, staff1), /Invalid status/)
+
+  // edit: items replaced, shipped-to separate, number kept
+  const e1 = await challans.updateChallan(c1.id, {
+    ...base, sameAsConsignee: false, shipName: 'Sonova Service Centre', shipAddress: 'Andheri', shipState: 'Maharashtra',
+    items: [{ productName: 'DC Moxi', quantity: 1, unitPrice: 25000 }],
+  }, staff1)
+  assert.equal(e1.challanNumber, c1.challanNumber)
+  assert.equal(e1.items.length, 1)
+  assert.equal(e1.totalValue, 25000)
+  assert.equal(e1.shipName, 'Sonova Service Centre')
+  assert.equal(await prisma.deliveryChallanItem.count({ where: { challanId: c1.id } }), 1, 'old item rows removed')
+
+  // status + list summary
+  await challans.setStatus(c3.id, 'AT_SERVICE_CENTRE', staff1)
+  await expectReject(challans.setStatus(c3.id, 'GONE', staff1), /Invalid status/)
+  let list = await challans.getChallans({ branchId: b1.id }, admin)
+  assert.equal(list.summary.total, 2)
+  assert.equal(list.summary.outCount, 2)
+  assert.equal(list.summary.overdue, 1)
+  assert.equal(list.summary.outValue, 25000 + c3.totalValue)
+  list = await challans.getChallans({ branchId: b1.id, status: 'OVERDUE' }, admin)
+  assert.deepEqual(list.challans.map(c => c.id), [c1.id])
+  await challans.setStatus(c1.id, 'RETURNED', staff1)
+  list = await challans.getChallans({ branchId: b1.id }, admin)
+  assert.equal(list.summary.overdue, 0, 'returned is never overdue')
+  assert.equal(list.summary.closed, 1)
+  assert.equal((await challans.getChallans({ search: 'nic88421' }, staff1)).challans.length, 2, 'search by tracking no.')
+  assert.equal((await challans.getChallans({ search: '1873K22' }, staff1)).challans.length, 1, 'search by serial no.')
+  assert.equal((await challans.getChallans({}, staff2)).challans.length, 1, 'staff see only their branch')
+  assert.equal((await challans.getChallans({ from: '2026-12-11', to: '2026-12-31', branchId: b1.id }, admin)).challans.length, 0)
+
+  // cancel keeps the row but drops it from the value
+  await challans.setStatus(c3.id, 'CANCELLED', admin)
+  list = await challans.getChallans({ branchId: b1.id }, admin)
+  assert.equal(list.summary.cancelled, 1)
+  assert.equal(list.summary.totalValue, 25000)
+
+  // parties: past consignees + dealers + branches
+  await prisma.dealer.create({ data: { name: 'DC Dealer', city: 'Agra', state: 'Uttar Pradesh', branchId: b1.id } })
+  const parties = await challans.getParties({}, staff1)
+  assert.ok(parties.some(x => x.name === 'Sonova Hearing India' && x.source === 'PAST' && x.gstin === '27ABCDE1234F1Z5'))
+  assert.ok(parties.some(x => x.name === 'DC Dealer' && x.source === 'DEALER' && x.address === 'Agra'))
+  assert.ok(parties.some(x => x.source === 'BRANCH' && x.name.includes('DC Lucknow')))
+  const found = await challans.searchProducts({ search: 'DC Moxi' }, staff1)
+  assert.equal(found[0].hsnCode, '9021')
+  assert.equal(found[0].stock, 3)
+
+  // delete: admins only; stock never moved
+  await expectReject(challans.deleteChallan(c2.id, staff2), /Only an admin/)
+  await challans.deleteChallan(c2.id, admin)
+  assert.equal(await prisma.deliveryChallanItem.count({ where: { challanId: c2.id } }), 0)
+  const stockAfter = await prisma.productStock.findFirst({ where: { productId: p.id, branchId: b1.id } })
+  assert.equal(stockAfter.currentStock, stockBefore.currentStock, 'challans never change stock')
 })
