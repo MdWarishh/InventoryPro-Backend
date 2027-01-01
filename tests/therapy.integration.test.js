@@ -351,3 +351,51 @@ test('a fee change with an effective date leaves earlier saved sessions alone', 
   const edited = (await sessions.updateSession(s14.id, { note: 'late', reason: 'note' }, ctx.admin)).session
   assert.equal(edited.therapistEarningPaise, 29120) // editing the row keeps its saved fee
 })
+
+test('Google Sheet import: parsers, dry run with needs-mapping, batches skip duplicates, aliases remembered', async () => {
+  const imp = await import('../src/modules/therapy/import.service.js')
+  assert.equal(imp.parseSheetDate('05/12/2026'), '2026-12-05')            // day first (India)
+  assert.equal(imp.parseSheetDate('12/05/2026', 'MDY'), '2026-12-05')
+  assert.equal(imp.parseSheetDate('2026-12-05 10:00:00'), '2026-12-05')
+  assert.equal(imp.parseSheetDate('5 Dec 2026'), '2026-12-05')
+  assert.equal(imp.parseSheetDate(46361), '2026-12-05')                  // Excel serial
+  assert.equal(imp.parseSheetDate('31/02/2026'), null)
+  assert.equal(imp.parseSheetTime('4:30:00 PM'), '16:30')
+  assert.equal(imp.parseSheetTime('12:05 am'), '00:05')
+  assert.equal(imp.parseSheetTime('09:15'), '09:15')
+  assert.equal(imp.parseAttendance(''), 'PRESENT')
+  assert.equal(imp.parseAttendance('Absent (informed)'), 'ABSENT_INFORMED')
+  assert.equal(imp.parseAttendance('Absent - not informed'), 'ABSENT_NOT_INFORMED')
+
+  const rows = [
+    { Timestamp: '05/12/2026 18:00:00', Date: '05/12/2026', Therapist: 'Dr. Wakas ( Speech Therapist )', 'Therapy Type': 'Speech Therapy', 'Patient Name': 'Ayaan  khan', 'In Time': '5:00:00 PM' },
+    { Timestamp: '06/12/2026 18:00:00', Date: '06/12/2026', Therapist: 'Wakas Sir', 'Therapy Type': 'Speech Therapy', 'Patient Name': 'Ayaan Khan', 'In Time': '5:00:00 PM' },
+    { Timestamp: '06/12/2026 18:00:00', Date: '06/12/2026', Therapist: 'Dr. Wakas ( Speech Therapist )', 'Therapy Type': 'Speech', 'Patient Name': 'New Kid', 'In Time': '6:00 PM' },
+    { Date: 'bad date', Therapist: 'x', 'Therapy Type': 'y', 'Patient Name': 'z' },
+  ]
+  const before = await prisma.therapySession.count()
+  const dry = await imp.analyseImport({ rows, branchId: ctx.delhi.id }, ctx.admin)
+  assert.equal(await prisma.therapySession.count(), before)               // dry run writes nothing
+  assert.equal(dry.total, 4)
+  assert.equal(dry.ready, 1)
+  assert.deepEqual(dry.unknownTherapists.map(t => t.name).sort(), ['Wakas Sir', 'x'])
+  assert.ok(dry.unknownTherapies.some(t => t.name === 'Speech'))
+  assert.ok(dry.unknownChildren.some(c => c.name === 'New Kid'))
+  assert.equal(dry.badDateCount, 1)
+  assert.equal(dry.perMonth[0].month, '2026-12')
+  await expectReject(imp.analyseImport({ rows, branchId: ctx.delhi.id }, ctx.reception), /Only an admin/)
+
+  const maps = { therapistMap: { 'Wakas Sir': ctx.wakas.id }, therapyMap: { Speech: ctx.speech.id }, childMap: { 'New Kid': 'NEW' } }
+  const r1 = await imp.commitImport({ rows, branchId: ctx.delhi.id, ...maps }, ctx.admin)
+  assert.equal(r1.imported, 3)
+  assert.equal(r1.skipped, 1)
+  assert.equal(r1.childrenCreated.length, 1)
+  const r2 = await imp.commitImport({ rows, branchId: ctx.delhi.id, ...maps, childMap: { 'New Kid': r1.childrenCreated[0].id } }, ctx.admin)
+  assert.equal(r2.imported, 0)
+  assert.equal(r2.duplicates, 3)                                          // never doubled
+  const s = await prisma.therapySession.findFirst({ where: { childId: ctx.ayaan.id, date: new Date('2026-12-05T00:00:00Z') } })
+  assert.equal(s.startTime, '17:00')
+  assert.equal(s.attendance, 'PRESENT')
+  assert.ok(await prisma.therapistAlias.findUnique({ where: { alias: 'wakas sir' } }))   // remembered for next time
+  assert.equal((await imp.analyseImport({ rows: rows.slice(1, 2), branchId: ctx.delhi.id }, ctx.admin)).unknownTherapists.length, 0)
+})

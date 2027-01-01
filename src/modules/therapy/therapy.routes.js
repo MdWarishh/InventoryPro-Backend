@@ -8,6 +8,7 @@ import * as profiles from './profiles.service.js'
 import * as packages from './packages.service.js'
 import * as payroll from './payroll.service.js'
 import { overview } from './overview.service.js'
+import { analyseImport, commitImport } from './import.service.js'
 import { getSettings, updateSettings } from './common.js'
 import prisma from '../../config/db.js'
 
@@ -99,6 +100,9 @@ router.get('/whatsapp', need(['THERAPY_PACKAGES', 'CHILDREN', 'THERAPY_SESSIONS'
 router.post('/reminders', need(['THERAPY_PACKAGES', 'CHILDREN', 'THERAPY_SESSIONS']), h(req => packages.logReminder(req.body, req.user), 'Reminder logged.', 201))
 
 // Sessions Overview
+// Google Sheet import (admin): dry run, then batches
+router.post('/import/analyse', need('THERAPY_SETTINGS', 'edit'), h(req => analyseImport(req.body, req.user)))
+router.post('/import/commit', need('THERAPY_SETTINGS', 'edit'), h(req => commitImport(req.body, req.user), 'Batch imported.'))
 router.get('/overview', need(['THERAPY_SESSIONS', 'THERAPISTS', 'CHILDREN']), h(req => overview(req.query, req.user)))
 
 // Payroll (Staff Salary)
