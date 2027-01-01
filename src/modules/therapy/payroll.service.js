@@ -71,7 +71,7 @@ export async function updateStaff(id, b, user) {
 }
 
 export async function changeSalary(staffId, b, user) {
-  adminOnly(user, 'change a salary')
+  if (user?.role !== 'SUPER_ADMIN') throw httpError(403, 'Only the main admin can change a salary')
   const staff = await prisma.payrollStaff.findUnique({ where: { id: staffId } })
   if (!staff) throw httpError(404, 'Staff not found')
   assertBranch(user, staff.branchId)
@@ -258,7 +258,7 @@ export async function markPaid(b, user) {
 }
 
 export async function sendToExpenses(b, user) {
-  adminOnly(user, 'send payroll to Expenses')
+  if (user?.role !== 'SUPER_ADMIN') throw httpError(403, 'Only the main admin can send payroll to Expenses (it covers all branches)')
   const month = checkMonth(b.month)
   if (month >= monthOf(istToday()) && !b.force) throw httpError(400, `${monthLabel(month)} is not over yet. Send it after the month ends.`)
   return prisma.$transaction(async (tx) => {

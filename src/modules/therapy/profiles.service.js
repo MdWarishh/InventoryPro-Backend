@@ -15,7 +15,11 @@ export function attendancePercent(rows) {
 }
 
 const yearOf = (month) => month.slice(0, 4)
-const monthsOfYear = (year) => Array.from({ length: 12 }, (_, i) => `${year}-${String(i + 1).padStart(2, '0')}`)
+/** The 12 months ending with `month` (so January still shows last year). */
+const last12 = (month) => {
+  const [y, m] = month.split('-').map(Number)
+  return Array.from({ length: 12 }, (_, i) => new Date(Date.UTC(y, m - 12 + i, 1)).toISOString().slice(0, 7))
+}
 
 /** Package money: paid from payments, due = amount − paid. */
 export async function packagesWithMoney(where) {
@@ -61,7 +65,7 @@ export async function childProfile(id, q = {}, user) {
 
   const inMonth = sessions.filter(s => s.payrollMonth === month)
   const inYear = sessions.filter(s => s.payrollMonth.startsWith(`${year}-`))
-  const perMonth = monthsOfYear(year).map(m => ({ month: m, sessions: sessions.filter(s => s.payrollMonth === m && s.countsAsSession).length }))
+  const perMonth = last12(month).map(m => ({ month: m, sessions: sessions.filter(s => s.payrollMonth === m && s.countsAsSession).length }))
 
   // Estimated end date of a running package: sessions left ÷ weekly plan.
   const today = istToday()
@@ -117,6 +121,7 @@ export async function therapistProfile(id, q = {}, user) {
     orderBy: [{ date: 'asc' }, { startTime: 'asc' }],
   })
   const counted = rows.filter(s => s.countsAsSession)
+  const perMonthCounts = await prisma.therapySession.groupBy({ by: ['payrollMonth'], where: { therapistId: id, countsAsSession: true, payrollMonth: { in: last12(month) }, ...LIVE }, _count: { _all: true } })
   const inMonth = counted.filter(s => s.payrollMonth === month)
   const monthAll = rows.filter(s => s.payrollMonth === month)
 
@@ -157,7 +162,7 @@ export async function therapistProfile(id, q = {}, user) {
       avgPerDay: days ? Math.round((inMonth.length * 10) / days) / 10 : 0,
     },
     children,
-    perMonth: monthsOfYear(year).map(m => ({ month: m, sessions: counted.filter(s => s.payrollMonth === m).length })),
+    perMonth: last12(month).map(m => ({ month: m, sessions: perMonthCounts.find(c => c.payrollMonth === m)?._count._all ?? 0 })),
     mix: Object.entries(mix).map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count),
     assessments: inMonth.filter(s => s.therapyType.isAssessment).map(s => ({ date: s.date, child: s.child, therapy: s.therapyType.name })).reverse(),
   }

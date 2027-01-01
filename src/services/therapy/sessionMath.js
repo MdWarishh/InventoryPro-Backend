@@ -198,7 +198,7 @@ export function fillTemplate(text, values) {
   let out = String(text ?? '')
   // Drop the whole "Balance due" line when nothing is due.
   if (!values.amount_due_paise) out = out.split('\n').filter(l => !l.includes('{amount_due}')).join('\n')
-  return out.replace(/\{(\w+)\}/g, (m, k) => (values[k] ?? values[k] === 0 ? String(values[k]) : m))
+  return out.replace(/\{(\w+)\}/g, (m, k) => (values[k] !== undefined && values[k] !== null ? String(values[k]) : m))
 }
 
 export const whatsappLink = (phoneDigits, message) =>

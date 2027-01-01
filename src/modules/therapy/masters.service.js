@@ -2,7 +2,7 @@
 // weekly schedule and child-specific rates.
 import prisma from '../../config/db.js'
 import { toPaise, toBp, toDay, normalisePhone } from '../../services/therapy/sessionMath.js'
-import { httpError, isAdmin, branchScope, writeBranch, assertBranch, audit } from './common.js'
+import { httpError, isAdmin, isSuperAdmin, branchScope, writeBranch, assertBranch, audit } from './common.js'
 
 const str = (v) => (v === undefined || v === null ? null : String(v).trim() || null)
 const optDay = (v) => (v ? toDay(v) : null)
@@ -116,6 +116,7 @@ export async function createTherapist(b, user) {
     const created = await tx.therapist.create({ data: { ...data, code: str(b.code) || await nextTherapistCode(tx), branchId } })
     for (const therapyTypeId of b.therapyTypeIds ?? []) await tx.therapistTherapy.create({ data: { therapistId: created.id, therapyTypeId } })
     await setAliases(tx, created.id, created.name, b.aliases)
+    if (b.payTerms && !isSuperAdmin(user)) throw httpError(403, 'Only the main admin can set pay terms')
     if (b.payTerms) await tx.therapistPayTerm.create({ data: { ...payTermData(b.payTerms), therapistId: created.id, createdById: user.id } })
     await audit({ entity: 'THERAPIST', entityId: created.id, action: 'CREATE', user, newValue: { ...created, therapyTypeIds: b.therapyTypeIds, payTerms: b.payTerms } }, tx)
     return created
@@ -163,7 +164,7 @@ export function payTermData(b) {
 }
 
 export async function addPayTerm(therapistId, b, user) {
-  if (!isAdmin(user)) throw httpError(403, 'Only an admin can change pay terms')
+  if (!isSuperAdmin(user)) throw httpError(403, 'Only the main admin can change pay terms')
   await getTherapist(therapistId, user)
   const data = payTermData(b)
   await assertMonthOpen(data.effectiveFrom.toISOString().slice(0, 7), 'change pay terms from')

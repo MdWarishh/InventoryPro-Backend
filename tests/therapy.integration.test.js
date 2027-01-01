@@ -105,6 +105,7 @@ test('schedule, effective-dated fees and pay terms; locked month refuses changes
   const t = await masters.addPayTerm(ctx.wakas.id, { model: 'FIXED', fixedMonthly: 30000, effectiveFrom: '2027-01-16' }, ctx.admin)
   assert.equal(t.fixedMonthlyPaise, 3000000)
   await expectReject(masters.addPayTerm(ctx.wakas.id, { model: 'PERCENTAGE', effectiveFrom: '2027-02-01' }, ctx.admin), /share %/)
+  await expectReject(masters.addPayTerm(ctx.wakas.id, { model: 'PERCENTAGE', sharePercent: 60, effectiveFrom: '2027-02-01' }, ctx.baDelhi), /main admin/) // manager cannot change pay terms
 
   const trail = await prisma.auditLog.findMany({ where: { entity: 'RATE' } })
   assert.equal(trail.length, 2)
@@ -124,6 +125,7 @@ test('settings: defaults, validated update, audit', async () => {
   assert.equal(u.attendanceRules.PRESENT.pay, true) // untouched rules keep defaults
   await expectReject(common.updateSettings({ perDayDivisor: 0 }, ctx.admin), /Invalid value/)
   await expectReject(common.updateSettings({ whatsappTemplates: { PAYMENT_DUE: { text: '  ' } } }, ctx.admin), /cannot be empty/)
+  await expectReject(common.updateSettings({ perDayDivisor: 26 }, ctx.baDelhi), /main admin/) // manager cannot change pay rules
   assert.equal(await prisma.auditLog.count({ where: { entity: 'SETTINGS' } }), 1)
   await common.updateSettings({ packageAlertThreshold: 3, attendanceRules: { ABSENT_NOT_INFORMED: { package: true, pay: false, session: false } } }, ctx.admin)
 })
@@ -192,6 +194,27 @@ test('one session updates package left, child profile, therapist profile, overvi
   assert.equal((await profiles.childProfile(ctx.ayaan.id, {}, ctx.reception)).packages[0].left, 19) // deleted rows never count
   assert.equal(await prisma.therapySession.count({ where: { id: a2.id } }), 1) // soft delete
   ctx.pkgAyaan = pkg
+})
+
+test('undo within 10 minutes by the same person; pay details hidden from users without salary access', async () => {
+  const s1 = (await sessions.createSession({ date: day(TODAY), childId: ctx.ayaan.id, therapyTypeId: ctx.speech.id, therapistId: ctx.wakas.id, startTime: '19:00' }, ctx.reception)).session
+  await expectReject(sessions.undoSession(s1.id, ctx.baDelhi), /10 minutes/)
+  await sessions.undoSession(s1.id, ctx.reception)
+  assert.ok((await prisma.therapySession.findUnique({ where: { id: s1.id } })).deletedAt)
+  const again = (await sessions.createSession({ date: day(TODAY), childId: ctx.ayaan.id, therapyTypeId: ctx.speech.id, therapistId: ctx.wakas.id, startTime: '19:00' }, ctx.reception)).session // slot free again
+  const old = await prisma.therapySession.create({ data: { ...(({ id, createdAt, updatedAt, ...r }) => r)(await prisma.therapySession.findUnique({ where: { id: s1.id } })), dedupeKey: null, deletedAt: null, createdAt: new Date(Date.now() - 11 * 60000) } })
+  await expectReject(sessions.undoSession(old.id, ctx.reception), /10 minutes/)
+  await prisma.therapySession.delete({ where: { id: old.id } })
+  await sessions.undoSession(again.id, ctx.reception) // leave Ayaan's package as the next test expects
+
+  const { stripPay } = await import('../src/modules/therapy/therapy.routes.js')
+  const today = await sessions.todaySessions({ date: day(TODAY) }, ctx.reception)
+  const text = JSON.stringify(stripPay(today))
+  assert.ok(!/shareBp|therapistEarningPaise|payModel/.test(text))
+  assert.ok(/feePerSessionPaise/.test(text)) // the child's fee stays visible
+  const list = stripPay(await masters.listTherapists({}, ctx.admin))
+  assert.ok(list.length && list.every(t => !('payTerms' in t)))
+  assert.ok(stripPay({ d: new Date('2026-01-01') }).d instanceof Date)
 })
 
 test('package finishes at 0, extra session is kept as unpaid and attaches to the renewal', async () => {
@@ -266,6 +289,7 @@ test('payroll November 2026: send to Expenses creates exactly 2 entries once, lo
   await payroll.setAttendance({ staffId: rec.id, date: '2026-11-10', status: 'UNPAID_LEAVE' }, ctx.admin)
   const hk = await payroll.createStaff({ name: 'Housekeeping', role: 'Housekeeping', monthlySalary: 9000, effectiveFromMonth: '2026-08', branchId: ctx.delhi.id }, ctx.admin)
   await payroll.addAdvance(hk.id, { amount: 6000, monthlyRecovery: 2000, givenOn: '2026-10-05' }, ctx.admin)
+  await expectReject(payroll.changeSalary(rec.id, { monthlySalary: 20000, effectiveFromMonth: '2027-01' }, ctx.baDelhi), /main admin/)
   await payroll.changeSalary(rec.id, { monthlySalary: 16500, effectiveFromMonth: '2027-01' }, ctx.admin)
 
   const dash = await payroll.dashboard({ month: nov }, ctx.admin)
@@ -279,7 +303,8 @@ test('payroll November 2026: send to Expenses creates exactly 2 entries once, lo
 
   await payroll.markPaid({ month: nov, personType: 'THERAPIST', personId: ctx.wakas.id, mode: 'BANK', paidOn: '2026-12-05' }, ctx.admin)
   const before = await prisma.expense.count()
-  await expectReject(payroll.sendToExpenses({ month: nov }, ctx.reception), /Only an admin/)
+  await expectReject(payroll.sendToExpenses({ month: nov }, ctx.reception), /main admin/)
+  await expectReject(payroll.sendToExpenses({ month: nov }, ctx.baDelhi), /main admin/) // covers all branches
   const run = await payroll.sendToExpenses({ month: nov }, ctx.admin)
   assert.equal(run.status, 'SENT')
   assert.equal(await prisma.expense.count(), before + 2)

@@ -19,8 +19,21 @@ router.use(authenticate)
 /** Passes when the user has `action` on ANY of the modules. */
 const need = (modules, action = 'view') => (req, res, next) =>
   [modules].flat().some(m => canUse(req.user, m, action)) ? next() : sendError(res, 'You do not have permission to perform this action.', 403)
-const h = (fn, message, code) => async (req, res) => sendSuccess(res, await fn(req), message, code)
 
+/** Pay details (share %, earnings, pay terms) only for people with salary access. */
+const PAY_KEYS = new Set(['payTerms', 'shareBp', 'payModel', 'therapistEarningPaise', 'hybridShareBp'])
+const seesPay = (user) => canUse(user, 'PAYROLL', 'view')
+export function stripPay(v) {
+  if (Array.isArray(v)) return v.map(stripPay)
+  if (!v || typeof v !== 'object' || Object.getPrototypeOf(v) !== Object.prototype) return v
+  const out = {}
+  for (const [k, x] of Object.entries(v)) if (!PAY_KEYS.has(k)) out[k] = stripPay(x)
+  return out
+}
+const h = (fn, message, code) => async (req, res) => {
+  const data = await fn(req)
+  sendSuccess(res, seesPay(req.user) ? data : stripPay(data), message, code)
+}
 const ANY = ['THERAPY_SESSIONS', 'CHILDREN', 'THERAPISTS', 'THERAPY_PACKAGES', 'PAYROLL', 'THERAPY_SETTINGS']
 
 // Settings
@@ -58,6 +71,7 @@ router.get('/sessions', need(['THERAPY_SESSIONS', 'CHILDREN', 'THERAPISTS']), h(
 router.post('/sessions/preview', need('THERAPY_SESSIONS', 'create'), h(req => sessions.previewSession(req.body, req.user)))
 router.post('/sessions', need('THERAPY_SESSIONS', 'create'), h(req => sessions.createSession(req.body, req.user), 'Session saved.', 201))
 router.post('/sessions/group', need('THERAPY_SESSIONS', 'create'), h(req => sessions.markGroup(req.body, req.user), 'Group attendance saved.'))
+router.post('/sessions/:id/undo', need('THERAPY_SESSIONS', 'create'), h(req => sessions.undoSession(req.params.id, req.user), 'Undone.'))
 router.put('/sessions/:id', need('THERAPY_SESSIONS', 'edit'), h(req => sessions.updateSession(req.params.id, req.body, req.user), 'Session updated.'))
 router.delete('/sessions/:id', need('THERAPY_SESSIONS', 'delete'), h(req => sessions.deleteSession(req.params.id, req.body, req.user), 'Session deleted.'))
 

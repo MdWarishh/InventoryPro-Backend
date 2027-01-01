@@ -232,6 +232,15 @@ export async function deleteSession(id, b = {}, user) {
   })
 }
 
+/** Undo a session the same user just marked (within 10 minutes). */
+export async function undoSession(id, user) {
+  const old = await prisma.therapySession.findUnique({ where: { id } })
+  if (!old || old.deletedAt) throw httpError(404, 'Session not found')
+  assertBranch(user, old.branchId)
+  if (old.createdById !== user.id || Date.now() - new Date(old.createdAt).getTime() > 10 * 60000) throw httpError(403, 'Undo is only possible for 10 minutes after marking')
+  await deleteSession(id, { reason: 'Undo' }, { ...user, role: user.role })
+}
+
 /** Group activity: one row per child present (keeps one-row-per-session true). */
 export async function markGroup(b, user) {
   const date = toDay(b.date ?? istToday())

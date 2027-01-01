@@ -104,6 +104,8 @@ export async function getSettings(db = prisma) {
   return out
 }
 
+/** Pay / attendance rules change salaries: main admin only. */
+const ADMIN_ONLY_SETTINGS = ['paidLeavesPerMonth', 'perDayDivisor', 'incentivePerAdmissionPaise', 'attendanceRules']
 const NUMERIC = { packageAlertThreshold: [0, 50], paymentDueDays: [0, 365], paidLeavesPerMonth: [0, 31], perDayDivisor: [1, 31], incentivePerAdmissionPaise: [0, 100000000], staffEditDays: [0, 31] }
 
 export async function updateSettings(body = {}, user) {
@@ -111,6 +113,7 @@ export async function updateSettings(body = {}, user) {
   const changes = {}
   for (const [k, v] of Object.entries(body)) {
     if (!(k in DEFAULT_SETTINGS)) continue
+    if (ADMIN_ONLY_SETTINGS.includes(k) && !isSuperAdmin(user)) throw httpError(403, 'Only the main admin can change pay and attendance rules')
     if (k in NUMERIC) {
       const n = Number(v); const [lo, hi] = NUMERIC[k]
       if (!Number.isInteger(n) || n < lo || n > hi) throw httpError(400, `Invalid value for ${k}`)

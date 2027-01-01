@@ -275,5 +275,6 @@ test('dates, phones and WhatsApp message', () => {
   const v = { parent_name: 'Mrs. Sana Khan', sessions_left: 2, total_sessions: 20, amount_due: '4,000', amount_due_paise: R(4000) }
   assert.equal(fillTemplate(tpl, v), 'Hello Mrs. Sana Khan\nOnly 2 of 20 left\nBalance due: ₹4,000\nThanks')
   assert.equal(fillTemplate(tpl, { ...v, amount_due: '0', amount_due_paise: 0 }), 'Hello Mrs. Sana Khan\nOnly 2 of 20 left\nThanks')
+  assert.equal(fillTemplate(tpl, { ...v, sessions_left: 0 }), 'Hello Mrs. Sana Khan\nOnly 0 of 20 left\nBalance due: ₹4,000\nThanks') // 0 is filled in, not left as {sessions_left}
   assert.equal(whatsappLink('919876543210', 'Hi 👋 & bye'), 'https://wa.me/919876543210?text=Hi%20%F0%9F%91%8B%20%26%20bye')
 })
