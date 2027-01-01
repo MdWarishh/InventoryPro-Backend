@@ -87,6 +87,12 @@ enum Module {
   INVOICES
   LEADS
   DELIVERY_CHALLANS
+  THERAPY_SESSIONS
+  CHILDREN
+  THERAPISTS
+  THERAPY_PACKAGES
+  PAYROLL
+  THERAPY_SETTINGS
 }
 
 enum AttendanceStatus {
@@ -201,6 +207,10 @@ model Branch {
   expenses  Expense[]
   leads     Lead[]
   deliveryChallans DeliveryChallan[]
+  therapyChildren   Child[]
+  therapists        Therapist[]
+  therapySessions   TherapySession[]
+  payrollStaff      PayrollStaff[]
 
   @@map("branches")
 }
@@ -978,4 +988,480 @@ model DeliveryChallanItem {
 
   @@index([challanId])
   @@map("delivery_challan_items")
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// THERAPY, PACKAGES & PAYROLL
+// Money is integer paise. Percentages are basis points (70% = 7000).
+// Calendar dates are stored as UTC midnight of the IST day (see dateOnly()).
+// Every count and total is computed from therapy_sessions rows.
+// ═══════════════════════════════════════════════════════════════════════════
+
+model TherapyType {
+  id                     String   @id @default(cuid())
+  name                   String   @unique
+  shortName              String?
+  isAssessment           Boolean  @default(false)
+  isGroup                Boolean  @default(false)
+  defaultFeePaise        Int      @default(0)
+  defaultPackageSessions Int      @default(0)
+  active                 Boolean  @default(true)
+  position               Int      @default(0)
+  createdAt              DateTime @default(now())
+  updatedAt              DateTime @updatedAt
+
+  therapists TherapistTherapy[]
+  sessions   TherapySession[]
+  packages   TherapyPackage[]
+  schedules  WeeklySchedule[]
+
+  @@map("therapy_types")
+}
+
+model Therapist {
+  id              String    @id @default(cuid())
+  code            String    @unique
+  name            String
+  phone           String?
+  qualification   String?
+  rciRegNo        String?
+  experienceYears Int?
+  joinedOn        DateTime?
+  branchId        String
+  status          String    @default("ACTIVE") // ACTIVE | INACTIVE
+  workingHours    String?
+  photoUrl        String?
+  userId          String?   @unique // optional CRM login of this therapist
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  branch    Branch             @relation(fields: [branchId], references: [id])
+  therapies TherapistTherapy[]
+  aliases   TherapistAlias[]
+  sessions  TherapySession[]
+  payTerms  TherapistPayTerm[]
+  schedules WeeklySchedule[]
+
+  @@index([branchId])
+  @@map("therapists")
+}
+
+model TherapistTherapy {
+  therapistId   String
+  therapyTypeId String
+  therapist     Therapist   @relation(fields: [therapistId], references: [id], onDelete: Cascade)
+  therapyType   TherapyType @relation(fields: [therapyTypeId], references: [id], onDelete: Cascade)
+
+  @@id([therapistId, therapyTypeId])
+  @@map("therapist_therapies")
+}
+
+model TherapistAlias {
+  id          String    @id @default(cuid())
+  alias       String    @unique // normalised (lower case, single spaces)
+  therapistId String
+  therapist   Therapist @relation(fields: [therapistId], references: [id], onDelete: Cascade)
+
+  @@map("therapist_aliases")
+}
+
+model Child {
+  id             String    @id @default(cuid())
+  code           String    @unique // LMR-0001
+  name           String
+  dob            DateTime?
+  gender         String?
+  parentName     String?
+  parentRelation String?
+  phone          String?
+  whatsappPhone  String?
+  address        String?
+  mainConcern    String?
+  referredBy     String?
+  joinedOn       DateTime
+  branchId       String
+  status         String    @default("ACTIVE") // ACTIVE | ON_HOLD | DISCHARGED
+  notes          String?
+  leadId         String?
+  createdById    String?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  branch    Branch           @relation(fields: [branchId], references: [id])
+  sessions  TherapySession[]
+  packages  TherapyPackage[]
+  payments  TherapyPayment[]
+  schedules WeeklySchedule[]
+  goals     TherapyGoal[]
+  notesLog  ProgressNote[]
+  rates     ChildTherapistRate[]
+
+  @@index([branchId, status])
+  @@index([name])
+  @@map("children")
+}
+
+model WeeklySchedule {
+  id            String    @id @default(cuid())
+  childId       String
+  therapyTypeId String
+  therapistId   String
+  weekday       Int // 1 = Monday … 7 = Sunday
+  startTime     String // "HH:MM"
+  endTime       String?
+  branchId      String
+  activeFrom    DateTime
+  activeTo      DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  child       Child       @relation(fields: [childId], references: [id], onDelete: Cascade)
+  therapyType TherapyType @relation(fields: [therapyTypeId], references: [id])
+  therapist   Therapist   @relation(fields: [therapistId], references: [id])
+
+  @@index([branchId, weekday])
+  @@index([childId])
+  @@map("weekly_schedules")
+}
+
+model TherapyPackage {
+  id               String    @id @default(cuid())
+  childId          String
+  therapyTypeId    String
+  therapistId      String?
+  totalSessions    Int
+  amountTotalPaise Int
+  startDate        DateTime
+  status           String    @default("ACTIVE") // ACTIVE | FINISHED | CANCELLED
+  renewedFromId    String?
+  notes            String?
+  branchId         String
+  createdById      String?
+  deletedAt        DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  child       Child            @relation(fields: [childId], references: [id])
+  therapyType TherapyType      @relation(fields: [therapyTypeId], references: [id])
+  sessions    TherapySession[]
+  payments    TherapyPayment[]
+
+  @@index([childId, therapyTypeId, status])
+  @@index([branchId, status])
+  @@map("therapy_packages")
+}
+
+model TherapyPayment {
+  id           String    @id @default(cuid())
+  childId      String
+  packageId    String?
+  amountPaise  Int
+  mode         String    @default("CASH") // CASH | UPI | CARD | BANK
+  paidOn       DateTime
+  receivedById String?
+  reference    String?
+  note         String?
+  branchId     String
+  deletedAt    DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  child   Child           @relation(fields: [childId], references: [id])
+  package TherapyPackage? @relation(fields: [packageId], references: [id])
+
+  @@index([childId])
+  @@index([packageId])
+  @@index([branchId, paidOn])
+  @@map("therapy_payments")
+}
+
+model TherapySession {
+  id                 String    @id @default(cuid())
+  date               DateTime
+  branchId           String
+  childId            String
+  therapyTypeId      String
+  therapistId        String
+  packageId          String?
+  startTime          String?
+  endTime            String?
+  attendance         String // PRESENT | ABSENT_NOT_INFORMED | ABSENT_INFORMED | MAKEUP | CANCELLED_BY_CLINIC | RESCHEDULED
+  note               String?
+  groupKey           String? // same value for every child of one group activity
+  // Snapshot taken when the row is saved — later fee/% changes never touch it.
+  feePerSessionPaise Int       @default(0)
+  shareBp            Int? // therapist share in basis points (70% = 7000)
+  payModel           String? // PERCENTAGE | FIXED | HYBRID | PER_SESSION_FLAT
+  therapistEarningPaise Int    @default(0)
+  countsForPackage   Boolean   @default(false)
+  countsForPay       Boolean   @default(false)
+  countsAsSession    Boolean   @default(false)
+  unpaidSession      Boolean   @default(false) // no package had sessions left
+  payrollMonth       String // YYYY-MM (IST)
+  dedupeKey          String?   @unique // child|therapy|therapist|date|time; null once deleted
+  createdById        String?
+  updatedById        String?
+  deletedAt          DateTime?
+  deletedById        String?
+  deleteReason       String?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  branch      Branch          @relation(fields: [branchId], references: [id])
+  child       Child           @relation(fields: [childId], references: [id])
+  therapyType TherapyType     @relation(fields: [therapyTypeId], references: [id])
+  therapist   Therapist       @relation(fields: [therapistId], references: [id])
+  package     TherapyPackage? @relation(fields: [packageId], references: [id])
+
+  @@index([date])
+  @@index([branchId, date])
+  @@index([therapistId, payrollMonth])
+  @@index([childId, date])
+  @@index([packageId])
+  @@map("therapy_sessions")
+}
+
+model TherapyGoal {
+  id              String    @id @default(cuid())
+  childId         String
+  therapistId     String?
+  therapyTypeId   String?
+  title           String
+  status          String    @default("NOT_STARTED") // NOT_STARTED | IN_PROGRESS | ACHIEVED | DROPPED
+  progressPercent Int       @default(0)
+  targetDate      DateTime?
+  achievedOn      DateTime?
+  notes           String?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  child Child @relation(fields: [childId], references: [id], onDelete: Cascade)
+
+  @@index([childId])
+  @@map("therapy_goals")
+}
+
+model ProgressNote {
+  id          String   @id @default(cuid())
+  childId     String
+  therapistId String?
+  type        String // ASSESSMENT | PROGRESS_REPORT | REASSESSMENT | NOTE
+  date        DateTime
+  title       String
+  summary     String?
+  fileUrl     String?
+  createdAt   DateTime @default(now())
+
+  child Child @relation(fields: [childId], references: [id], onDelete: Cascade)
+
+  @@index([childId, date])
+  @@map("progress_notes")
+}
+
+model ChildTherapistRate {
+  id                 String   @id @default(cuid())
+  childId            String
+  therapistId        String? // null = any therapist
+  therapyTypeId      String
+  feePerSessionPaise Int
+  effectiveFrom      DateTime
+  note               String?
+  createdById        String?
+  createdAt          DateTime @default(now())
+
+  child Child @relation(fields: [childId], references: [id], onDelete: Cascade)
+
+  @@index([childId, therapyTypeId, effectiveFrom])
+  @@map("child_therapist_rates")
+}
+
+model TherapistPayTerm {
+  id                   String   @id @default(cuid())
+  therapistId          String
+  model                String // PERCENTAGE | FIXED | HYBRID | PER_SESSION_FLAT
+  shareBp              Int? // PERCENTAGE share; for FIXED an optional "compare at" %
+  fixedMonthlyPaise    Int?
+  hybridBasePaise      Int?
+  hybridTargetSessions Int?
+  hybridShareBp        Int?
+  flatPerSessionPaise  Int?
+  effectiveFrom        DateTime
+  note                 String?
+  createdById          String?
+  createdAt            DateTime @default(now())
+
+  therapist Therapist @relation(fields: [therapistId], references: [id], onDelete: Cascade)
+
+  @@index([therapistId, effectiveFrom])
+  @@map("therapist_pay_terms")
+}
+
+model PayrollStaff {
+  id        String    @id @default(cuid())
+  name      String
+  role      String // Director | Clinic Manager | Receptionist | Patient Coordinator | Housekeeping | Office Assistant | Other
+  branchId  String
+  phone     String?
+  joinedOn  DateTime?
+  status    String    @default("ACTIVE") // ACTIVE | INACTIVE
+  userId    String?   @unique
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  branch     Branch               @relation(fields: [branchId], references: [id])
+  salaries   StaffSalaryTerm[]
+  attendance StaffAttendanceDay[]
+  advances   StaffAdvance[]
+  extras     StaffMonthExtra[]
+
+  @@map("payroll_staff")
+}
+
+model StaffSalaryTerm {
+  id                 String   @id @default(cuid())
+  staffId            String
+  monthlySalaryPaise Int
+  effectiveFromMonth String // YYYY-MM
+  note               String?
+  createdById        String?
+  createdAt          DateTime @default(now())
+
+  staff PayrollStaff @relation(fields: [staffId], references: [id], onDelete: Cascade)
+
+  @@unique([staffId, effectiveFromMonth])
+  @@map("staff_salary_terms")
+}
+
+model StaffAttendanceDay {
+  id      String   @id @default(cuid())
+  staffId String
+  date    DateTime
+  status  String // PRESENT | PAID_LEAVE | UNPAID_LEAVE | HOLIDAY | WEEK_OFF
+  staff   PayrollStaff @relation(fields: [staffId], references: [id], onDelete: Cascade)
+
+  @@unique([staffId, date])
+  @@map("staff_attendance_days")
+}
+
+model StaffAdvance {
+  id                   String    @id @default(cuid())
+  staffId              String
+  amountPaise          Int
+  givenOn              DateTime
+  monthlyRecoveryPaise Int
+  note                 String?
+  createdById          String?
+  deletedAt            DateTime?
+  createdAt            DateTime  @default(now())
+
+  staff PayrollStaff @relation(fields: [staffId], references: [id], onDelete: Cascade)
+
+  @@map("staff_advances")
+}
+
+model StaffMonthExtra {
+  id         String @id @default(cuid())
+  staffId    String
+  month      String // YYYY-MM
+  admissions Int    @default(0)
+  bonusPaise Int    @default(0)
+  note       String?
+  staff      PayrollStaff @relation(fields: [staffId], references: [id], onDelete: Cascade)
+
+  @@unique([staffId, month])
+  @@map("staff_month_extras")
+}
+
+model PayrollRun {
+  id                  String    @id @default(cuid())
+  month               String    @unique // YYYY-MM
+  status              String    @default("DRAFT") // DRAFT | FINALISED | SENT
+  therapistTotalPaise Int       @default(0)
+  staffTotalPaise     Int       @default(0)
+  finalisedAt         DateTime?
+  sentAt              DateTime?
+  sentById            String?
+  expenseIds          String[]
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  lines PayrollLine[]
+
+  @@map("payroll_runs")
+}
+
+model PayrollLine {
+  id              String    @id @default(cuid())
+  runId           String
+  personType      String // THERAPIST | STAFF
+  personId        String
+  grossPaise      Int
+  deductionsPaise Int       @default(0)
+  additionsPaise  Int       @default(0)
+  netPaise        Int
+  status          String    @default("PENDING") // PENDING | PAID
+  paidOn          DateTime?
+  mode            String?
+  breakdown       Json?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  run PayrollRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@unique([runId, personType, personId])
+  @@map("payroll_lines")
+}
+
+model PayrollAdjustment {
+  id              String   @id @default(cuid())
+  month           String // the open month that carries the correction
+  personType      String // THERAPIST | STAFF
+  personId        String
+  amountPaise     Int // + or −
+  reason          String
+  sourceSessionId String?
+  createdById     String?
+  createdAt       DateTime @default(now())
+
+  @@index([month, personType, personId])
+  @@map("payroll_adjustments")
+}
+
+model RemindersLog {
+  id          String   @id @default(cuid())
+  childId     String
+  packageId   String?
+  template    String
+  phone       String
+  messageText String
+  sentById    String?
+  sentAt      DateTime @default(now())
+
+  @@index([childId])
+  @@index([packageId])
+  @@map("reminders_log")
+}
+
+model TherapySetting {
+  key       String   @id
+  value     Json
+  updatedAt DateTime @updatedAt
+
+  @@map("therapy_settings")
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  entity    String
+  entityId  String
+  action    String // CREATE | UPDATE | DELETE | RESTORE | SEND | UNDO_SEND
+  userId    String?
+  oldValue  Json?
+  newValue  Json?
+  reason    String?
+  createdAt DateTime @default(now())
+
+  @@index([entity, entityId])
+  @@index([createdAt])
+  @@map("audit_log")
 }

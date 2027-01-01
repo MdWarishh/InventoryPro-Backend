@@ -14,6 +14,7 @@ import stockRoutes from './modules/stock/stock.routes.js'
 import serialRoutes from './modules/serial-numbers/serial.routes.js'
 import invoiceRoutes from './modules/invoices/invoices.routes.js'
 import deliveryChallanRoutes from './modules/delivery-challans/delivery-challans.routes.js'
+import therapyRoutes from './modules/therapy/therapy.routes.js'
 import reportRoutes from './modules/reports/reports.routes.js'
 import bulkRoutes from './modules/bulk-upload/bulk.routes.js'
 import meetingRoutes from './modules/meetings/meetings.routes.js'
@@ -81,6 +82,7 @@ app.use('/api/stock', stockRoutes)
 app.use('/api/serials', serialRoutes)
 app.use('/api/invoices', invoiceRoutes)
 app.use('/api/delivery-challans', deliveryChallanRoutes)
+app.use('/api/therapy', therapyRoutes)
 app.use('/api/reports', reportRoutes)
 app.use('/api/bulk-upload', bulkRoutes)
 app.use('/api/meetings', meetingRoutes)

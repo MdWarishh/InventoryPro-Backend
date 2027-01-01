@@ -12,7 +12,7 @@
     "db:migrate": "prisma migrate dev",
     "db:studio": "prisma studio",
     "db:seed": "node prisma/seed.js",
-    "test": "node --test --test-concurrency=1 tests/inventory.integration.test.js",
+    "test": "node --test --test-concurrency=1 tests/inventory.integration.test.js tests/therapy.math.test.js tests/therapy.integration.test.js",
     "report:dealer-stock": "node scripts/dealer-stock-reconciliation.js"
   },
   "prisma": {
